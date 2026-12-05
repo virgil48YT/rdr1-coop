@@ -19,7 +19,7 @@ Rough:
 
 * the remote actor is driven by script natives (`MoveTo`, `Teleport`), so movement
   will never match native replication smoothness; teleport correction is limited
-  to genuine discontinuities (3 m+) and logged
+  to genuine discontinuities (9 m+) and logged
 * outfits the build cannot express are clamped instead of retried forever
   (e.g. John Marston reads back model 172)
 * missions/quests are not synchronised; both players share one world state
@@ -33,8 +33,8 @@ library at all, so the transport provider is genuinely absent.
 ## Requirements
 
 * Red Dead Redemption 1 PC, build `1.0.42.49788435` (checked at load; other builds are refused)
-* [ScriptHookRDR](https://github.com/youneedsomemilk/RDR1-Example-Script) — **not included**
-  You need its `inc/` headers and `lib/ScriptHookRDR.lib` to build
+* ScriptHookRDR SDK — **not included**; set `RDR_SDK` to its root directory
+  containing `inc/` and `lib/ScriptHookRDR.lib`
 * MSVC 2022 (x64) and CMake 3.20+
 * MinHook (vendored upstream, not included): `git clone --depth 1 https://github.com/TsudaKageyu/minhook third_party/minhook`
 
@@ -46,6 +46,16 @@ cmake --build build --config Release
 ```
 
 Output: `build/Release/RDRCoop.asi`. Copy it to `<game>/plugins/`.
+
+GitHub Actions builds the plugin, server, and UDP test on pushes to `main`.
+Pushing a `v*` tag publishes a release under that tag; `workflow_dispatch` builds
+the selected ref and publishes a `build-<short-sha>` release. The release assets
+include `RDRCoop.asi` and `RDRCoopServer.exe`; `coop_udp_test.exe` is run as a CI
+gate. Configure repository variables `RDR_SDK_REPOSITORY` (`owner/repo`) and
+`RDR_SDK_REF` (full commit SHA); for a private SDK repository, also set the
+`RDR_SDK_TOKEN` secret. The checked-out SDK repository may contain the SDK files
+directly or the provided SDK zip archive. The networking send interval, playout
+delay, and maximum extrapolation are configured in `src/coop_live.hpp`.
 
 The research probe is a separate project:
 

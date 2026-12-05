@@ -74,14 +74,17 @@ int main() {
             "initial motion point");
     require(quantizePosition({2.f, 0.f, 0.f}, second.cell, second.positionCm),
             "final motion point");
-    require(motion.push(12, second) && motion.push(10, first), "reordered snapshots");
-    require(motion.sample(11, 0.f, 1.f / 30.f)->position[0] == 1.f, "position interpolation");
+    require(motion.push(12.0, second) && motion.push(10.0, first), "reordered snapshots");
+    const auto rendered = motion.sample(11.0, 125.0);
+    require(rendered && rendered->position[0] == 1.f, "position interpolation");
     auto attached = second;
     attached.parent = 11;
     attached.attachmentRevision = 1;
-    require(motion.push(14, attached), "attachment transition");
-    require(motion.sample(13, 0.f, 1.f / 30.f)->parent == 0 &&
-            motion.sample(14, 0.f, 1.f / 30.f)->parent == 11, "attachment frame boundary");
+    require(motion.push(14.0, attached), "attachment transition");
+    const auto oldAttachment = motion.sample(13.0, 125.0);
+    const auto newAttachment = motion.sample(14.0, 125.0);
+    require(motion.size() == 1 && !oldAttachment && newAttachment &&
+            newAttachment->parent == 11, "attachment history reset");
     Loop hostWire(0), clientWire(1);
     hostWire.remote = &clientWire;
     clientWire.remote = &hostWire;

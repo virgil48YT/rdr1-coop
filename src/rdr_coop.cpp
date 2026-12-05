@@ -21,13 +21,11 @@
 namespace {
 using namespace coop;
 using namespace coop::live;
-using Clock = std::chrono::steady_clock;
 constexpr float Rad = std::numbers::pi_v<float> / 180.f;
 constexpr int FriendBlip = 325;
 constexpr float HudTitleSize = 0.032f;
 constexpr float HudBodySize = 0.022f;
 constexpr float NameTagSize = 0.024f;
-constexpr auto TickInterval = std::chrono::microseconds(33333);
 constexpr u64 StreamTimeout = 4000;
 
 template<class Result, class... Arg>
@@ -191,16 +189,16 @@ public:
     void update(u64 now, const RenderPose& pose, const Sample& state, Actor local,
                 Vector3 localPos, const char* tag, const std::filesystem::path& path) {
         Vector3 dst{pose.position[0], pose.position[1], pose.position[2]};
-        if (!finite(dst) || distanceSquared(dst, localPos) > 160.f * 160.f) {
+        if (!local || !valid(local) || !finite(dst) ||
+            (dst.x == 0.f && dst.y == 0.f && dst.z == 0.f) ||
+            distanceSquared(dst, localPos) > 160.f * 160.f) {
             if (actor_ || layout_) reset();
             return;
         }
         if (actor_ && (!valid(actor_) || actor_ == local || native<BOOL>(N::IsPlayer, actor_))) {
             log(path, "Replica actor %d went stale (valid %d, local %d); respawning in 600 ms", actor_,
                 valid(actor_) ? 1 : 0, local);
-            removeBlip();
-            actor_ = 0;
-            current_ = NoCharacter;
+            clearActor();
             respawnAt_ = now + 600;
         }
         const float heading = 2.f * std::atan2(pose.rotation[1], pose.rotation[3]) / Rad;
@@ -212,6 +210,10 @@ public:
             if (solo) dst = patrolGround(dst, localPos.y);
             if (!load(now, state.character, dst, heading, local, tag, path)) return;
         }
+        const bool attachmentChanged = attachmentKnown_ &&
+                                       pose.attachmentRevision != attachmentRevision_;
+        attachmentKnown_ = true;
+        attachmentRevision_ = pose.attachmentRevision;
         if (now >= nextDiag_) {
             nextDiag_ = now + 5000;
             const auto here = position(actor_);
@@ -240,20 +242,17 @@ public:
         }
         const bool aims = (pose.flags & Aiming) && state.weapon >= 0;
         const bool frozen = (pose.flags & Frozen) != 0;
-        const auto& velocity = state.pose.velocityCms;
-        const float vx = velocity[0] * 0.01f, vz = velocity[2] * 0.01f;
+        const float vx = pose.velocity[0], vz = pose.velocity[2];
         const float speed = std::hypot(vx, vz);
         const bool moves = speed > 0.30f && !frozen && !aims;
-        // Teleport is a discontinuity primitive, not a correction primitive.
-        // Correcting at 0.52 m (moving) / 0.035 m (idle) snapped on almost
-        // every interpolated frame, which is the constant teleporting the
-        // playtest showed. Only real gaps snap; small error is left to the
-        // gait-driven MoveTo below (or to the next interpolated sample).
-        constexpr float SnapDistance = 3.0f;
+        // Teleport is reserved for discontinuities; locomotion handles drift.
+        constexpr float SnapDistance = static_cast<float>(MotionHistory::TeleportDistanceMeters);
         constexpr float DriftDistance = 0.45f;
         const float errorSquared = finite(actual) ? distanceSquared(actual, dst) : 1e9f;
-        const bool snapped = errorSquared > SnapDistance * SnapDistance;
+        const bool snapped = attachmentChanged || errorSquared > SnapDistance * SnapDistance;
         if (snapped) {
+            native<void>(N::ClearTask, actor_);
+            moving_ = false;
             NativeVector destination(dst);
             native<void>(N::Teleport, actor_, destination.data(), FALSE, FALSE, FALSE);
             if (now >= nextSnapLog_) {
@@ -316,6 +315,7 @@ private:
         weapon_ = NoWeapon;
         aiming_ = gold_ = moving_ = false;
         nextAim_ = nextEquip_ = nextMove_ = 0;
+        attachmentKnown_ = false;
         lastHeading_ = NAN;
     }
 
@@ -417,14 +417,17 @@ private:
     i16 weapon_{NoWeapon};
     bool alternate_{}, aiming_{}, gold_{}, moving_{};
     float lastHeading_{NAN};
+    u16 attachmentRevision_{};
+    bool attachmentKnown_{};
     u64 requestAt_{}, retry_{}, nextAim_{}, nextEquip_{}, nextMove_{};
     u64 respawnAt_{}, nextDiag_{}, nextSnapLog_{};
 };
 std::optional<Sample> capture(Actor actor, Mode mode, u16 chosen) {
-    if (!actor || chosen == NoCharacter) return {};
+    if (!actor || !valid(actor) || chosen == NoCharacter) return {};
     Sample sample{};
     const auto p = position(actor);
-    if (!finite(p) || !quantizePosition({p.x, p.y, p.z}, sample.pose.cell, sample.pose.positionCm))
+    if (!finite(p) || (p.x == 0.f && p.y == 0.f && p.z == 0.f) ||
+        !quantizePosition({p.x, p.y, p.z}, sample.pose.cell, sample.pose.positionCm))
         return {};
     const auto heading = native<float>(N::Heading, actor);
     if (!std::isfinite(heading)) return {};
@@ -499,7 +502,7 @@ public:
             static_cast<unsigned long>(TargetBuild));
     }
 
-    void frame(std::span<const DWORD> keys, Clock::time_point time, u64 now) {
+    void frame(std::span<const DWORD> keys, u64 now) {
         const Actor local = playerActor();
         const bool cutscene = local && native<BOOL>(N::CutscenePlaying);
         const bool canPlay = local && !cutscene && !native<BOOL>(N::IsPaused);
@@ -522,13 +525,9 @@ public:
         for (auto key : keys) handleKey(key, local, canPlay, now);
         if (canPlay) applySelection(local, now);
 
-        if (time >= nextTick_) {
-            nextTick_ += TickInterval;
-            if (nextTick_ <= time) nextTick_ = time + TickInterval;
-            network_.poll(now, local && !cutscene && network_.mode() != Mode::Offline
-                ? capture(local, network_.mode(), active_) : std::nullopt);
-            ingest();
-        }
+        network_.poll(now, local && !cutscene && network_.mode() != Mode::Offline
+            ? capture(local, network_.mode(), active_) : std::nullopt);
+        ingest();
         if (canPlay) render(local, now);
         if (hud_) overlay(local, now);
     }
@@ -640,7 +639,8 @@ private:
             feedback_ = "Could not open UDP socket.";
         }
         replica_.reset();
-        history_ = {};
+        history_.clear();
+        remoteClock_.reset();
         serial_.reset();
         lastConnected_ = false;
         generation_ = network_.generation();
@@ -673,7 +673,8 @@ private:
     void ingest() {
         if (generation_ != network_.generation()) {
             replica_.reset();
-            history_ = {};
+            history_.clear();
+            remoteClock_.reset();
             serial_.reset();
             generation_ = network_.generation();
             if (network_.timedOut())
@@ -685,25 +686,31 @@ private:
             log(log_, lastConnected_ ? "Peer connected" : "Peer disconnected or timed out");
         }
         const auto& state = network_.remote();
-        const auto tick = network_.receivedSerial();
-        if (state && (!serial_ || newer(tick, *serial_))) {
-            if (!serial_ || remoteCharacter_ != state->character) {
-                history_ = {};
-                remoteCharacter_ = state->character;
+        const auto receivedSamples = network_.takeReceived();
+        if (!receivedSamples.empty()) {
+            const auto& newest = receivedSamples.back();
+            remoteClock_.observe(newest.senderTimeMs, newest.receivedAt);
+        }
+        for (const auto& received : receivedSamples) {
+            if (!serial_ || newer(received.serial, *serial_)) {
+                if (!serial_ || remoteCharacter_ != received.sample.character) {
+                    history_.clear();
+                    remoteCharacter_ = received.sample.character;
+                }
+                const auto mappedTime = remoteClock_.map(received.senderTimeMs);
+                if (history_.push(mappedTime, received.sample.pose)) serial_ = received.serial;
             }
-            if (history_.push(tick, state->pose)) serial_ = tick;
         }
     }
 
     void render(Actor local, u64 now) {
         const auto& state = network_.remote();
-        if (!state || !serial_ || now - network_.receivedAt() > 900) {
+        if (!valid(local) || !state || !serial_ || now - network_.receivedAt() > 900) {
             if (replica_.actor()) replica_.reset();
             return;
         }
-        const auto elapsed = (now - network_.receivedAt()) * 0.03f;
-        const auto whole = static_cast<u32>(elapsed);
-        const auto pose = history_.sample(*serial_ - 2 + whole, elapsed - whole, 1.f / 30.f);
+        const auto pose = history_.sample(static_cast<double>(now) - PlayoutDelayMs,
+                                          MaxExtrapolationMs);
         if (!pose) return;
         const auto tag = state->pose.flags & TestPartner ? "Test partner" : "Player 2";
         replica_.update(now, *pose, *state, local, position(local), tag, log_);
@@ -759,9 +766,9 @@ private:
     UdpSession network_;
     Replica replica_;
     MotionHistory history_;
+    RemoteClock remoteClock_;
     std::optional<u32> serial_;
     Actor lastLocal_{};
-    Clock::time_point nextTick_{Clock::now()};
     u64 requestedAt_{};
     u32 generation_{};
     u16 active_{NoCharacter}, requested_{NoCharacter}, remoteCharacter_{NoCharacter};
@@ -798,7 +805,7 @@ void scriptMain() {
             std::copy_n(pendingKeys.begin(), count, keys.begin());
             queuedKeys = 0;
         }
-        game.frame({keys.data(), count}, Clock::now(), GetTickCount64());
+        game.frame({keys.data(), count}, GetTickCount64());
         WAIT(0);
     }
 }

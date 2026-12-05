@@ -6,68 +6,99 @@ namespace coop {
 struct RenderPose {
     Entity id, parent;
     u16 attachmentRevision, flags;
-    Vec position;
+    Vec position, velocity;
     Quat rotation;
     float aimYaw, aimPitch; // degrees
 };
 
-// One history per known entity. Clear it on lifecycle discontinuities and
-// reliable teleports. Render the parent at the same tick before composing.
+class RemoteClock {
+public:
+    void observe(u64 senderTimeMs, u64 receivedAtMs) {
+        const double measuredOffset = static_cast<double>(receivedAtMs) -
+                                      static_cast<double>(senderTimeMs);
+        if (!offset_) {
+            offset_ = measuredOffset;
+        } else {
+            const double correction = std::clamp((measuredOffset - *offset_) * 0.02, -1.0, 1.0);
+            *offset_ += correction;
+        }
+    }
+
+    double map(u64 senderTimeMs) const {
+        return static_cast<double>(senderTimeMs) + offset_.value_or(0.0);
+    }
+
+    void reset() { offset_.reset(); }
+
+private:
+    std::optional<double> offset_;
+};
+
 class MotionHistory {
 public:
-    bool push(u32 tick, const Pose& pose) {
-        if (!validPose(pose) || (id_ && pose.id != id_)) return false;
-        constexpr u32 depth = 32;
-        if (!latest_ || newer(tick, *latest_)) {
-            if (latest_ && tick - *latest_ >= depth) frames_ = {};
-            latest_ = tick;
+    static constexpr double TeleportDistanceMeters = 9.0;
+
+    bool push(double timeMs, const Pose& pose) {
+        if (!validPose(pose) || !std::isfinite(timeMs)) return false;
+        if (id_ && pose.id != id_) clear();
+        if (const auto* latest = latestFrame()) {
+            if (latest->pose.parent != pose.parent ||
+                latest->pose.attachmentRevision != pose.attachmentRevision ||
+                distanceSquared(latest->pose, pose) >
+                    TeleportDistanceMeters * TeleportDistanceMeters) {
+                clear();
+            } else if (latestTime_ && *latestTime_ - timeMs > 2000.0) {
+                return false;
+            }
         }
-        if (*latest_ - tick >= depth) return false;
         id_ = pose.id;
-        frames_[tick % depth] = Frame{tick, pose};
+        frames_[next_] = Frame{timeMs, pose};
+        next_ = (next_ + 1) % frames_.size();
+        count_ = std::min(count_ + 1, frames_.size());
+        if (!latestTime_ || timeMs > *latestTime_) latestTime_ = timeMs;
         return true;
     }
 
-    std::optional<RenderPose> sample(u32 tick, float fraction, float stepSeconds) const {
-        if (!latest_ || !std::isfinite(fraction) || fraction < 0.f || fraction >= 1.f ||
-            !std::isfinite(stepSeconds) || stepSeconds <= 0.f) return {};
+    std::optional<RenderPose> sample(double timeMs, double maxExtrapolationMs) const {
+        if (!count_ || !std::isfinite(timeMs) || !std::isfinite(maxExtrapolationMs) ||
+            maxExtrapolationMs < 0.0) return {};
         const Frame* before{};
         const Frame* after{};
-        float previous = -10000.0f;
-        float next = 10000.0f;
         for (const auto& entry : frames_) {
-            if (!entry || *latest_ - entry->tick >= frames_.size()) continue;
-            const auto dt = std::bit_cast<i32>(entry->tick - tick);
-            if (dt < -32 || dt > 32) continue;
-            const float distance = static_cast<float>(dt) - fraction;
-            if (distance <= 0.f && distance > previous) {
+            if (!entry) continue;
+            if (entry->timeMs <= timeMs && (!before || entry->timeMs > before->timeMs))
                 before = &*entry;
-                previous = distance;
-            }
-            if (distance > 0.f && distance < next) {
+            if (entry->timeMs > timeMs && (!after || entry->timeMs < after->timeMs))
                 after = &*entry;
-                next = distance;
-            }
         }
         if (!before) {
-            if (!after) return {};
-            return render(after->pose);
+            return {};
         }
+
         auto rendered = render(before->pose);
         const auto& a = before->pose;
         if (!after) {
-            const float seconds = std::min(-previous * stepSeconds, 0.066f);
+            const double elapsedMs = timeMs - before->timeMs;
+            if (elapsedMs > maxExtrapolationMs) return {};
+            const float seconds = static_cast<float>(elapsedMs / 1000.0);
+            const float speed = std::sqrt(rendered.velocity[0] * rendered.velocity[0] +
+                                          rendered.velocity[1] * rendered.velocity[1] +
+                                          rendered.velocity[2] * rendered.velocity[2]);
+            const float scale = speed > 12.f ? 12.f / speed : 1.f;
             for (std::size_t i = 0; i < 3; ++i)
-                rendered.position[i] += a.velocityCms[i] * 0.01f * seconds;
+                rendered.position[i] += rendered.velocity[i] * scale * seconds;
             return rendered;
         }
 
         const auto& b = after->pose;
         if (a.parent != b.parent || a.attachmentRevision != b.attachmentRevision) return rendered;
         const auto end = render(b);
-        const float t = -previous / (next - previous);
-        for (std::size_t i = 0; i < 3; ++i)
+        const float t = static_cast<float>((timeMs - before->timeMs) /
+                                           (after->timeMs - before->timeMs));
+        for (std::size_t i = 0; i < 3; ++i) {
             rendered.position[i] = std::lerp(rendered.position[i], end.position[i], t);
+            rendered.velocity[i] = std::lerp(rendered.velocity[i], end.velocity[i], t);
+        }
 
         float dot{};
         for (std::size_t i = 0; i < 4; ++i) dot += rendered.rotation[i] * end.rotation[i];
@@ -78,25 +109,61 @@ public:
             v = std::lerp(v, sign * end.rotation[i], t);
             length += v * v;
         }
-        for (auto& v : rendered.rotation) v /= std::sqrt(length);
+        if (!std::isfinite(length) || length <= 1e-8f) {
+            rendered.rotation = end.rotation;
+        } else {
+            for (auto& v : rendered.rotation) v /= std::sqrt(length);
+        }
         const float yawDelta = std::remainder(end.aimYaw - rendered.aimYaw, 360.f);
         rendered.aimYaw = std::remainder(rendered.aimYaw + t * yawDelta, 360.f);
         rendered.aimPitch = std::lerp(rendered.aimPitch, end.aimPitch, t);
         return rendered;
     }
 
+    void clear() {
+        frames_ = {};
+        next_ = count_ = 0;
+        latestTime_.reset();
+        id_ = 0;
+    }
+
+    std::size_t size() const { return count_; }
+
 private:
-    struct Frame { u32 tick; Pose pose; };
-    static RenderPose render(const Pose& pose) {
-        RenderPose result{pose.id, pose.parent, pose.attachmentRevision, pose.flags, {},
-                          *unpackRotation(pose.rotation), pose.aimYaw * 0.01f, pose.aimPitch * 0.01f};
-        for (std::size_t i = 0; i < 3; ++i)
-            result.position[i] = pose.cell[i] * 32.f + pose.positionCm[i] * 0.01f;
+    struct Frame { double timeMs; Pose pose; };
+
+    static double distanceSquared(const Pose& a, const Pose& b) {
+        double result{};
+        for (std::size_t i = 0; i < 3; ++i) {
+            const double left = a.cell[i] * 32.0 + a.positionCm[i] * 0.01;
+            const double right = b.cell[i] * 32.0 + b.positionCm[i] * 0.01;
+            const double delta = left - right;
+            result += delta * delta;
+        }
         return result;
     }
 
-    std::array<std::optional<Frame>, 32> frames_{};
-    std::optional<u32> latest_;
+    const Frame* latestFrame() const {
+        const Frame* latest{};
+        for (const auto& entry : frames_)
+            if (entry && (!latest || entry->timeMs > latest->timeMs)) latest = &*entry;
+        return latest;
+    }
+
+    static RenderPose render(const Pose& pose) {
+        RenderPose result{pose.id, pose.parent, pose.attachmentRevision, pose.flags, {}, {}, {},
+                          pose.aimYaw * 0.01f, pose.aimPitch * 0.01f};
+        for (std::size_t i = 0; i < 3; ++i) {
+            result.position[i] = pose.cell[i] * 32.f + pose.positionCm[i] * 0.01f;
+            result.velocity[i] = pose.velocityCms[i] * 0.01f;
+        }
+        result.rotation = *unpackRotation(pose.rotation);
+        return result;
+    }
+
+    std::array<std::optional<Frame>, 64> frames_{};
+    std::optional<double> latestTime_;
     Entity id_{};
+    std::size_t next_{}, count_{};
 };
 } // namespace coop

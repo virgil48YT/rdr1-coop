@@ -14,10 +14,11 @@ using namespace coop::live;
 
 struct Peer {
     sockaddr_in address{};
-    u64 guest{}, challenge{}, lastSeen{}, poseAt{};
-    u32 inbound{}, outbound{};
+    u64 guest{}, challenge{}, lastSeen{}, poseAt{}, nextStateSend{}, senderTimeMs{};
+    u32 inbound{};
     bool confirmed{};
     std::optional<Sample> pose;
+    std::deque<ReceivedSample> pending;
 };
 
 struct TestPatrol {
@@ -123,7 +124,7 @@ public:
                 if (solo_) patrol_.reset();
             }
         }
-        for (unsigned count = 0; count < 64; ++count) {
+        for (;;) {
             std::array<u8, 128> bytes{};
             sockaddr_in from{};
             int addressSize = sizeof(from);
@@ -145,13 +146,25 @@ public:
             const auto fresh = [now](const Peer& p) {
                 return p.confirmed && p.pose && now - p.poseAt < 950;
             };
-            auto outgoing = solo_ ? (fresh(peer) ? testPartner(*peer.pose, patrol_, now) : std::nullopt)
-                                  : (fresh(other) ? other.pose : std::nullopt);
-            if (outgoing) {
+            if (solo_) {
+                if (!fresh(peer) || now < peer.nextStateSend) continue;
+                auto outgoing = testPartner(*peer.pose, patrol_, now);
+                if (!outgoing) continue;
                 outgoing->pose.id = 1;
-                send(peer, {Message::State, peer.guest, peer.challenge, ++peer.outbound,
-                            outgoing->character, outgoing});
-            } else if (now >= nextHeartbeat_) {
+                send(peer, {Message::State, peer.guest, peer.challenge,
+                            static_cast<u32>(now / StateSendIntervalMs),
+                            outgoing->character, outgoing, now});
+                peer.nextStateSend = now + StateSendIntervalMs;
+            } else {
+                while (!other.pending.empty()) {
+                    auto received = std::move(other.pending.front());
+                    other.pending.pop_front();
+                    received.sample.pose.id = 1;
+                    send(peer, {Message::State, peer.guest, peer.challenge, received.serial,
+                                received.sample.character, received.sample, received.senderTimeMs});
+                }
+            }
+            if (now >= nextHeartbeat_) {
                 send(peer, {Message::Spawn, peer.guest, peer.challenge, 0, NoCharacter, {}});
             }
         }
@@ -199,6 +212,9 @@ private:
                 peer->pose->pose.flags &= static_cast<u16>(~TestPartner);
                 peer->poseAt = now;
                 peer->inbound = data.serial;
+                peer->senderTimeMs = data.senderTimeMs;
+                if (!solo_)
+                    peer->pending.push_back({data.serial, data.senderTimeMs, now, *peer->pose});
             }
         }
     }

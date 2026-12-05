@@ -1,0 +1,131 @@
+name: Build and release
+
+on:
+  push:
+    branches:
+      - main
+    tags:
+      - "v*"
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    runs-on: windows-latest
+    steps:
+      - name: Check out project
+        uses: actions/checkout@v4
+
+      - name: Configure x64 Release tests
+        run: >-
+          cmake -S . -B build -G "Visual Studio 17 2022" -A x64
+
+      - name: Build test targets
+        run: >-
+          cmake --build build --config Release
+          --target RDRCoopServer coop_udp_test coop_reference
+
+      - name: Run UDP test executable
+        run: .\build\Release\coop_udp_test.exe
+
+      - name: Run CTest suite
+        run: ctest --test-dir build -C Release --output-on-failure
+
+      - name: Validate ScriptHookRDR SDK settings
+        shell: pwsh
+        env:
+          SDK_REPOSITORY: ${{ vars.RDR_SDK_REPOSITORY }}
+          SDK_REF: ${{ vars.RDR_SDK_REF }}
+        run: |
+          if ([string]::IsNullOrWhiteSpace($env:SDK_REPOSITORY)) {
+            throw "Set repository variable RDR_SDK_REPOSITORY to the SDK owner/repo."
+          }
+          if ($env:SDK_REF -notmatch '^[0-9a-fA-F]{40}$') {
+            throw "Set repository variable RDR_SDK_REF to the SDK's full 40-character commit SHA."
+          }
+
+      - name: Check out ScriptHookRDR SDK
+        uses: actions/checkout@v4
+        with:
+          repository: ${{ vars.RDR_SDK_REPOSITORY }}
+          ref: ${{ vars.RDR_SDK_REF }}
+          token: ${{ secrets.RDR_SDK_TOKEN || github.token }}
+          path: external/ScriptHook-example
+
+      - name: Prepare ScriptHookRDR SDK
+        id: sdk
+        shell: pwsh
+        env:
+          WORKSPACE: ${{ github.workspace }}
+        run: |
+          $sdk = Join-Path $env:WORKSPACE "external/ScriptHook-example"
+          if (Test-Path (Join-Path $sdk "sdk/inc/main.h")) {
+            $sdk = Join-Path $sdk "sdk"
+          } elseif (-not (Test-Path (Join-Path $sdk "inc/main.h"))) {
+            $archives = @(Get-ChildItem -LiteralPath $sdk -Filter "*.zip" -File)
+            if ($archives.Count -ne 1) {
+              throw "SDK repository must contain sdk/inc/main.h or exactly one SDK zip archive."
+            }
+            $unpacked = Join-Path $sdk ".unpacked"
+            Expand-Archive -LiteralPath $archives[0].FullName -DestinationPath $unpacked -Force
+            if (Test-Path (Join-Path $unpacked "sdk/inc/main.h")) {
+              $sdk = Join-Path $unpacked "sdk"
+            } else {
+              $sdk = $unpacked
+            }
+          }
+          if (-not (Test-Path (Join-Path $sdk "lib/ScriptHookRDR.lib"))) {
+            throw "SDK is missing lib/ScriptHookRDR.lib."
+          }
+          "path=$sdk" >> $env:GITHUB_OUTPUT
+
+      - name: Configure x64 Release plugin
+        run: >-
+          cmake -S . -B build -G "Visual Studio 17 2022" -A x64
+          -DRDR_SDK:PATH="${{ steps.sdk.outputs.path }}"
+
+      - name: Build co-op plugin
+        run: cmake --build build --config Release --target RDRCoop
+
+      - name: Re-run CTest release gate
+        run: ctest --test-dir build -C Release --output-on-failure
+
+      - name: Package release files
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force -Path dist | Out-Null
+          Copy-Item build/Release/RDRCoop.asi dist/
+          Copy-Item build/Release/RDRCoopServer.exe dist/
+
+      - name: Upload build artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: rdr1-coop-windows-x64
+          path: dist/*
+          if-no-files-found: error
+
+      - name: Select release tag
+        id: release
+        shell: pwsh
+        env:
+          REF_TYPE: ${{ github.ref_type }}
+          REF_NAME: ${{ github.ref_name }}
+          COMMIT_SHA: ${{ github.sha }}
+        run: |
+          if ($env:REF_TYPE -eq "tag") {
+            $tag = $env:REF_NAME
+          } else {
+            $tag = "build-$($env:COMMIT_SHA.Substring(0, 7))"
+          }
+          "tag=$tag" >> $env:GITHUB_OUTPUT
+
+      - name: Publish GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ steps.release.outputs.tag }}
+          target_commitish: ${{ github.sha }}
+          generate_release_notes: true
+          overwrite_files: true
+          files: dist/*

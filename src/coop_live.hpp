@@ -1,12 +1,18 @@
 #pragma once
 #include "coop_motion.hpp"
+#include <deque>
+#include <utility>
+#include <vector>
 
 namespace coop::live {
 inline constexpr u16 Port = 27015;
 inline constexpr u64 ConnectTimeoutMs = 8000;
+inline constexpr u64 StateSendIntervalMs = 33;
+inline constexpr u64 PlayoutDelayMs = 100;
+inline constexpr double MaxExtrapolationMs = 125.0;
 inline constexpr u32 TargetBuild = 49788435;
 inline constexpr u32 Magic = 0x31434452;
-inline constexpr u16 Version = 1;
+inline constexpr u16 Version = 2;
 enum class Message : u8 { Hello = 1, Welcome, Spawn, State };
 enum class Mode { Offline, Host, Guest };
 struct Character {
@@ -41,6 +47,52 @@ struct MessageData {
     u32 serial{};
     u16 character{NoCharacter};
     std::optional<Sample> sample;
+    u64 senderTimeMs{};
+};
+struct ReceivedSample {
+    u32 serial{};
+    u64 senderTimeMs{}, receivedAt{};
+    Sample sample;
+};
+
+class ReceivedSamples {
+public:
+    bool push(u32 serial, u64 senderTimeMs, u64 receivedAt, const Sample& sample) {
+        if (latestSerial_ && !newer(serial, *latestSerial_)) return false;
+        latestSerial_ = serial;
+        latest_ = sample;
+        latestReceivedAt_ = receivedAt;
+        pending_.push_back({serial, senderTimeMs, receivedAt, sample});
+        return true;
+    }
+
+    std::vector<ReceivedSample> drain() {
+        std::vector<ReceivedSample> result;
+        result.reserve(pending_.size());
+        while (!pending_.empty()) {
+            result.push_back(std::move(pending_.front()));
+            pending_.pop_front();
+        }
+        return result;
+    }
+
+    void clear() {
+        latestSerial_.reset();
+        latest_.reset();
+        latestReceivedAt_ = 0;
+        pending_.clear();
+    }
+
+    const std::optional<Sample>& latest() const { return latest_; }
+    std::optional<u32> latestSerial() const { return latestSerial_; }
+    u64 receivedAt() const { return latestReceivedAt_; }
+    std::size_t queued() const { return pending_.size(); }
+
+private:
+    std::optional<u32> latestSerial_;
+    std::optional<Sample> latest_;
+    std::deque<ReceivedSample> pending_;
+    u64 latestReceivedAt_{};
 };
 
 inline bool knownWeapon(i16 value) {
@@ -57,13 +109,14 @@ inline std::optional<Datagram> encode(const MessageData& data) {
             data.sample->pose.parent || (data.sample->pose.flags & ~LivePoseFlags)) return {};
         const auto snapshot = encodeSnapshot(0, data.serial, {&data.sample->pose, 1});
         if (!snapshot) return {};
+        writer.put(data.senderTimeMs, 8);
         writer.put(static_cast<u16>(data.sample->weapon), 2);
         for (auto byte : snapshot->view().subspan(HeaderBytes + 1)) writer.put(byte, 1);
     }
     return writer.packet;
 }
 inline std::optional<MessageData> decode(std::span<const u8> bytes) {
-    if (bytes.size() < 33 || bytes.size() > 33 + 2 + PoseBytes) return {};
+    if (bytes.size() < 33 || bytes.size() > 33 + 8 + 2 + PoseBytes) return {};
     Reader reader{bytes};
     if (reader.get(4) != Magic || reader.get(2) != Version || reader.get(4) != TargetBuild) return {};
     MessageData data{};
@@ -80,8 +133,10 @@ inline std::optional<MessageData> decode(std::span<const u8> bytes) {
             if (!data.host || data.serial || !reader.bytes.empty()) return {};
             break;
         case Message::State: {
-            if (!data.host || data.character >= Characters.size() || reader.bytes.size() != PoseBytes + 2)
+            if (!data.host || data.character >= Characters.size() ||
+                reader.bytes.size() != PoseBytes + 10)
                 return {};
+            data.senderTimeMs = reader.scalar<u64>();
             const auto weapon = reader.scalar<i16>();
             if (!knownWeapon(weapon)) return {};
             // Reuse the reference's snapshot validation and canonical pose layout.
@@ -90,7 +145,7 @@ inline std::optional<MessageData> decode(std::span<const u8> bytes) {
             for (std::size_t i = 0; i < PoseBytes; ++i) payload[i + 1] = reader.bytes[i];
             Sample sample{};
             if (!decodeSnapshot(Reader{payload}, {&sample.pose, 1}) || sample.pose.parent ||
-                sample.pose.attachmentRevision || (sample.pose.flags & ~LivePoseFlags)) return {};
+                (sample.pose.flags & ~LivePoseFlags)) return {};
             sample.character = data.character;
             sample.weapon = weapon;
             data.sample = sample;
@@ -117,7 +172,9 @@ public:
     u32 generation() const;
     u32 receivedSerial() const;
     u64 receivedAt() const;
+    u32 sentSerial() const;
     const std::optional<Sample>& remote() const;
+    std::vector<ReceivedSample> takeReceived();
 private:
     struct State;
     State* state_;

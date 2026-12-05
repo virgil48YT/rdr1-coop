@@ -37,10 +37,10 @@ struct UdpSession::State {
     sockaddr_in peer{}, configured{};
     bool winsock{}, connected{}, timedOut{};
     int error{};
-    u64 guest{}, host{}, lastPacket{}, nextHello{}, receiveTime{};
+    u64 guest{}, host{}, lastPacket{}, nextHello{}, nextStateSend{};
     std::optional<u64> joinStarted;
-    u32 serial{}, sequence{}, generation{};
-    std::optional<Sample> remote;
+    u32 sequence{}, generation{};
+    ReceivedSamples samples;
 
     void clearPeer() {
         peer = configured;
@@ -48,9 +48,9 @@ struct UdpSession::State {
         joinStarted.reset();
         guest = mode == Mode::Guest ? randomNonce() : 0;
         host = 0;
-        lastPacket = nextHello = receiveTime = 0;
-        serial = sequence = 0;
-        remote.reset();
+        lastPacket = nextHello = nextStateSend = 0;
+        sequence = 0;
+        samples.clear();
         ++generation;
     }
 
@@ -99,10 +99,9 @@ struct UdpSession::State {
         }
         if (data.kind != Message::State || !data.sample) return;
         const Entity expected = mode == Mode::Host ? 2 : 1;
-        if (data.sample->pose.id != expected || (remote && !newer(data.serial, serial))) return;
-        serial = data.serial;
-        remote = data.sample;
-        receiveTime = lastPacket = now;
+        if (data.sample->pose.id != expected ||
+            !samples.push(data.serial, data.senderTimeMs, now, *data.sample)) return;
+        lastPacket = now;
         connected = true;
     }
 };
@@ -179,7 +178,7 @@ void UdpSession::poll(u64 now, const std::optional<Sample>& local) {
     if (s.mode == Mode::Offline) return;
     if (s.host && now - s.lastPacket > 5000) s.clearPeer();
     const u16 character = local ? local->character : NoCharacter;
-    for (unsigned budget = 32; budget; --budget) {
+    for (;;) {
         std::array<u8, 128> bytes{};
         sockaddr_in from{};
         int count = sizeof(from);
@@ -209,8 +208,9 @@ void UdpSession::poll(u64 now, const std::optional<Sample>& local) {
         s.nextHello = now + 250;
         s.send(s.peer, {Message::Hello, s.guest, 0, 0, character, {}});
     }
-    if (s.connected && local) {
-        s.send(s.peer, {Message::State, s.guest, s.host, ++s.sequence, character, local});
+    if (s.connected && local && now >= s.nextStateSend) {
+        s.nextStateSend = now + StateSendIntervalMs;
+        s.send(s.peer, {Message::State, s.guest, s.host, ++s.sequence, character, local, now});
     } else if (s.connected && s.mode == Mode::Host && now >= s.nextHello) {
         s.nextHello = now + 250;
         s.send(s.peer, {Message::Spawn, s.guest, s.host, 0, character, {}});
@@ -222,8 +222,14 @@ bool UdpSession::connected() const { return state_->connected; }
 bool UdpSession::timedOut() const { return state_->timedOut; }
 int UdpSession::error() const { return state_->error; }
 u32 UdpSession::generation() const { return state_->generation; }
-u32 UdpSession::receivedSerial() const { return state_->serial; }
-u64 UdpSession::receivedAt() const { return state_->receiveTime; }
-const std::optional<Sample>& UdpSession::remote() const { return state_->remote; }
+u32 UdpSession::receivedSerial() const {
+    return state_->samples.latestSerial().value_or(0);
+}
+u64 UdpSession::receivedAt() const { return state_->samples.receivedAt(); }
+u32 UdpSession::sentSerial() const { return state_->sequence; }
+const std::optional<Sample>& UdpSession::remote() const { return state_->samples.latest(); }
+std::vector<ReceivedSample> UdpSession::takeReceived() {
+    return state_->samples.drain();
+}
 } // namespace coop::live
 
