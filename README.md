@@ -70,7 +70,8 @@ The Windows x64 build, UDP tests and GitHub Release are automated by
 Configure repository variables `RDR_SDK_REPOSITORY` and `RDR_SDK_REF` (a full commit SHA) to the
 ScriptHookRDR SDK repository; private SDK repositories also need the `RDR_SDK_TOKEN` secret.
 Dispatching on a version tag publishes that tag; dispatching on a branch publishes a
-`build-<short-sha>` release.
+`build-<short-sha>` release. Successful runs cache the CMake/Ninja build tree by source revision
+and SDK ref.
 
 The research probe is a separate project:
 

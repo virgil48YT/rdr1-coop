@@ -18,6 +18,14 @@ jobs:
         with:
           arch: x64
 
+      - name: Cache CMake/Ninja build tree
+        uses: actions/cache@v4
+        with:
+          path: build
+          key: ${{ runner.os }}-msvc-x64-${{ vars.RDR_SDK_REF }}-${{ hashFiles('CMakeLists.txt', 'src/**') }}
+          restore-keys: |
+            ${{ runner.os }}-msvc-x64-${{ vars.RDR_SDK_REF }}-
+
       - name: Configure x64 Release tests
         run: >-
           cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release
