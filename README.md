@@ -75,7 +75,6 @@ cmake --build probe/build --config Release
 2. Start the relay on one machine, either interactively or headless:
 
    ```bash
-   RDRCoopServer --host 192.168.1.20      # wait for two players, print stats
    RDRCoopServer --solo 127.0.0.1         # one game, synthetic test partner
    RDRCoopServer --self-test              # relay + solo loopback checks
    ```
