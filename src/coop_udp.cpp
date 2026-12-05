@@ -44,7 +44,7 @@ struct UdpSession::State {
     sockaddr_in peer{}, configured{};
     bool winsock{}, connected{}, timedOut{};
     int error{};
-    u64 guest{}, host{}, lastPacket{}, nextHello{}, receiveTime{};
+    u64 guest{}, host{}, lastPacket{}, nextHello{}, nextHeartbeatAt{}, receiveTime{};
     u64 nextStateAt{};
     std::optional<u64> joinStarted;
     u32 serial{}, generation{};
@@ -76,13 +76,15 @@ struct UdpSession::State {
     u32 ackEvent{};
     u32 peerAck{};
 
-    void clearPeer() {
+    void clearPeer(bool keepGuest = true) {
+        const auto previousGuest = guest;
         peer = configured;
         connected = false;
         joinStarted.reset();
-        guest = mode == Mode::Guest ? randomNonce() : 0;
+        guest = mode == Mode::Guest
+            ? (keepGuest && previousGuest ? previousGuest : randomNonce()) : 0;
         host = 0;
-        lastPacket = nextHello = receiveTime = nextStateAt = 0;
+        lastPacket = nextHello = nextHeartbeatAt = receiveTime = nextStateAt = 0;
         serial = outTick = 0;
         outgoingCount = batchCount = 0;
         outgoing = {};
@@ -154,6 +156,10 @@ struct UdpSession::State {
             return;
         }
         if (!host || host != data.host) return;
+        if (data.kind == Message::Heartbeat) {
+            if (connected) lastPacket = now;
+            return;
+        }
         if (data.kind == Message::Spawn) {
             if (mode == Mode::Host || connected) {
                 lastPacket = now;
@@ -259,6 +265,7 @@ bool UdpSession::open(Mode mode, const char* ipv4, u16 port) {
 
 void UdpSession::close() {
     auto& s = *state_;
+    const auto guest = s.guest;
     if (s.socket != INVALID_SOCKET) closesocket(s.socket);
     if (s.winsock) WSACleanup();
     s.socket = INVALID_SOCKET;
@@ -266,7 +273,8 @@ void UdpSession::close() {
     s.mode = Mode::Offline;
     s.timedOut = false;
     s.configured = {};
-    s.clearPeer();
+    s.clearPeer(false);
+    s.guest = guest;
 }
 
 void UdpSession::poll(u64 now, const std::optional<Sample>& local) {
@@ -304,6 +312,10 @@ void UdpSession::poll(u64 now, const std::optional<Sample>& local) {
         s.send(s.peer, {Message::Hello, s.guest, 0, 0, 0, {}, 0, {}});
     }
     if (s.connected) {
+        if (now >= s.nextHeartbeatAt) {
+            s.send(s.peer, {Message::Heartbeat, s.guest, s.host, 0, 0, {}, 0, {}});
+            s.nextHeartbeatAt = now + HeartbeatIntervalMs;
+        }
         if (local && now >= s.nextStateAt) {
             Sample stamped = *local;
             stamped.tick = ++s.outTick;

@@ -197,7 +197,6 @@ public:
                 }
             }
         }
-        if (now >= nextHeartbeat_) nextHeartbeat_ = now + 250;
         if (verbose_ && now >= nextStats_) {
             nextStats_ = now + 5000;
             report();
@@ -231,14 +230,34 @@ private:
 
     void incoming(const sockaddr_in& from, const MessageData& data, u64 now) {
         Peer* peer{};
+        Peer* sameGuest{};
+        Peer* sameAddress{};
         Peer* seat{};
         for (std::size_t i = 0; i < (solo_ ? 1u : peers_.size()); ++i) {
             auto& candidate = peers_[i];
-            if (candidate.guest == data.guest && same(candidate.address, from)) peer = &candidate;
+            if (candidate.guest == data.guest) {
+                sameGuest = &candidate;
+                if (same(candidate.address, from)) peer = &candidate;
+            }
+            if (candidate.guest && same(candidate.address, from)) sameAddress = &candidate;
             if (!candidate.guest && !seat) seat = &candidate;
         }
         if (data.kind == Message::Hello) {
-            if (!peer && seat) {
+            if (!peer && sameAddress) {
+                peer = sameAddress;
+                if (sameGuest && sameGuest != peer) *sameGuest = {};
+                const auto nonce = challenge();
+                if (!nonce) return;
+                *peer = {};
+                peer->address = from;
+                peer->guest = data.guest;
+                peer->challenge = nonce;
+                peer->lastSeen = now;
+            } else if (!peer && sameGuest) {
+                peer = sameGuest;
+                peer->address = from;
+                peer->lastSeen = now;
+            } else if (!peer && seat) {
                 const auto nonce = challenge();
                 if (!nonce) return;
                 *seat = {};
@@ -254,7 +273,12 @@ private:
             }
             return;
         }
-        if (!peer || data.host != peer->challenge) return;
+        if (!peer || !same(peer->address, from) || data.host != peer->challenge) return;
+        if (data.kind == Message::Heartbeat) {
+            peer->lastSeen = now;
+            send(*peer, {Message::Heartbeat, peer->guest, peer->challenge, 0, 0, {}, 0, {}});
+            return;
+        }
         if (data.kind == Message::Spawn) {
             confirm(*peer, now);
             return;
@@ -325,7 +349,7 @@ private:
     bool started_{}, solo_{}, verbose_{true};
     u16 port_{};
     int error_{};
-    u64 nextHeartbeat_{}, nextStats_{}, nextSoloAt_{}, now_{};
+    u64 nextStats_{}, nextSoloAt_{}, now_{};
     u32 soloTick_{};
     u64 received_{}, inbound_{}, sent_{}, outbound_{};
     std::array<Peer, 2> peers_{};
@@ -373,6 +397,51 @@ int test(bool solo) {
     }
     return 0;
 }
+
+int reconnectTest() {
+    Server server;
+    UdpSession first, second;
+    if (!server.open("127.0.0.1", 0, false, false) ||
+        !first.open(Mode::Guest, "127.0.0.1", server.port())) return 21;
+
+    Sample left{};
+    left.model = Characters[0].model;
+    left.pose.id = 2;
+    left.pose.rotation = packRotation({0.f, 0.f, 0.f, 1.f}).value();
+    if (!quantizePosition({-20.f, 1.f, 7.f}, left.pose.cell, left.pose.positionCm)) return 22;
+    for (u64 now = 0; now <= 6500; now += 33) {
+        first.poll(now, left);
+        server.tick(now);
+        Sleep(1);
+    }
+    if (!first.connected() || first.remote() || server.peers() != 1) return 23;
+
+    first.close();
+    if (!first.open(Mode::Guest, "127.0.0.1", server.port())) return 24;
+    for (u64 now = 6600; now <= 7300; now += 33) {
+        first.poll(now, left);
+        server.tick(now);
+        Sleep(1);
+    }
+    if (!first.connected() || first.remote() || server.peers() != 1) return 25;
+
+    if (!second.open(Mode::Guest, "127.0.0.1", server.port())) return 26;
+    Sample right = left;
+    right.model = Characters[2].model;
+    if (!quantizePosition({-18.f, 1.f, 7.f}, right.pose.cell, right.pose.positionCm)) return 27;
+    for (u64 now = 7400; now <= 9000; now += 33) {
+        first.poll(now, left);
+        second.poll(now, right);
+        server.tick(now);
+        first.poll(now + 1, left);
+        second.poll(now + 1, right);
+        Sleep(1);
+    }
+    if (server.peers() != 2 || !first.remote() || !second.remote() ||
+        first.remote()->model != right.model || second.remote()->model != left.model ||
+        first.remote()->pose.positionCm == left.pose.positionCm) return 28;
+    return 0;
+}
 }
 
 int main(int argc, char** argv) {
@@ -386,8 +455,11 @@ int main(int argc, char** argv) {
                 validSessionAddress("26.1.2.999") || validSessionAddress("0.0.0.0")) return 5;
             const int relay = test(false);
             const int solo = test(true);
-            if (relay || solo) std::cerr << "Relay test " << relay << ", solo test " << solo << '\n';
-            return relay || solo ? 1 : 0;
+            const int reconnect = reconnectTest();
+            if (relay || solo || reconnect)
+                std::cerr << "Relay test " << relay << ", solo test " << solo
+                          << ", reconnect test " << reconnect << '\n';
+            return relay || solo || reconnect ? 1 : 0;
         } else if (arg == "--host" || arg == "--solo") {
             mode = std::string(arg);
             if (i + 1 < argc && argv[i + 1][0] != '-') address = argv[++i];

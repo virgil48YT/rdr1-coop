@@ -1,0 +1,165 @@
+# Verified RDR1 Sync Native Audit
+
+Read-only audit for the local RDR1 PC build. This file records native hashes,
+available call signatures, local executable registration evidence, and script
+examples. `Any` is preserved where the SDK/NativeDB do not specify a stronger
+type; it must not be replaced with a guessed type.
+
+## Local executable and native-table evidence
+
+- Executable: `/home/mxxme/Downloads/rdr/Red Dead Redemption/RDR.exe`
+- PE version resource `ProductVersion`: `1.0.42.49788435`
+- SHA-256: `4d3f7a26cd22b3ead541f37f278f2d8ad905f0321d21e33e696be62c475913d7`
+- Addresses below are VAs with image base `0x140000000`.
+- The registration initializers load a handler address into `R8`, a 32-bit
+  native hash into `EDX`, then call `0x1401E7140`. The callee stores the hash
+  and handler pointer in its runtime table (the disassembly writes the hash at
+  the indexed entry and the handler pointer in the following slot). A listed
+  address is the initializer instruction that loads the hash; it is not the
+  native's implementation address.
+- Example registration sites: `IS_ACTOR_RAGDOLL` at `0x140AD2AF5`,
+  `FIND_NEAREST_DOOR` at `0x1406F9C1B`, `GET_ACTOR_FROM_ACTORSET` at
+  `0x140AD6719`, and `LOCATE_PHYSINSTS_OF_PARTIAL_TYPE` at `0x1406AE25F`.
+- `tools/pe_recon.py` helps locate strings/xrefs, not native registrations.
+  `tools/disasm_xref.py` mapped the containing initializer functions; Capstone
+  was unavailable, so instruction verification used `objdump`. `tools/registry.py`
+  examines named-module lookups, not native registrations.
+
+Sources:
+
+- Bundled SDK: `third_party/ScriptHookRDR/ScriptHookRDR-SDK.zip`, especially
+  `sdk/inc/natives.h`, `sdk/inc/nativeCaller.h`, and `sdk/inc/main.h`.
+- NativeDB data at commit
+  [`c8a2721f1ad6e0ec5fc3b355b5dc7b75191e2c67`](https://github.com/TheRouletteBoi/rdr-nativedb-data/blob/c8a2721f1ad6e0ec5fc3b355b5dc7b75191e2c67/natives.json).
+- Decompiled PC scripts at commit
+  [`ef4da4f45c6594da0d325237baa569e9d1b22f23`](https://github.com/Red-Mods/RDR2-Decompiled-Scripts/tree/ef4da4f45c6594da0d325237baa569e9d1b22f23/pc_scripts).
+
+## Doors
+
+All rows below are present in the local executable's native registration
+initializers. Signatures are the SDK/NativeDB declarations; `Any` remains
+intentionally unresolved. Local sites are VAs.
+
+| Native | Hash | Local registration VA | Declared signature |
+|---|---:|---:|---|
+| `FIND_NEAREST_DOOR` | `0x9CB5372B` | `0x1406F9C1B` | `Any(Any, Any)` |
+| `GET_DOOR_FROM_OBJECT` | `0x9CE0AA24` | `0x1406F9C31` | `int(Any)` |
+| `IS_DOOR_VALID` | `0x7F0F079B` | `0x1406F9C47` | `BOOL(Any)` |
+| `IS_DOOR_LOCKED` | `0x19FB9518` | `0x1406F9C5D` | `BOOL(Any)` |
+| `SET_DOOR_LOCK` | `0x184924E2` | `0x1406F9C73` | `void(Any, Any)` |
+| `IS_DOOR_CLOSED` | `0x48659CD7` | `0x1406F9C89` | `BOOL(Any)` |
+| `IS_DOOR_OPENED` | `0x211DD9D2` | `0x1406F9C9F` | `BOOL(Any)` |
+| `IS_DOOR_OPENING` | `0x52BB0836` | `0x1406F9CB5` | `BOOL(Any)` |
+| `IS_DOOR_CLOSING` | `0xCBA9F32C` | `0x1406F9CCB` | `BOOL(Any)` |
+| `SET_DOOR_AUTO_CLOSE` | `0xD3300956` | `0x1406F9CE1` | `void(Any, Any)` |
+| `SET_DOOR_CURRENT_SPEED` | `0x5BCFC899` | `0x1406F9CF7` | `int(Any, Any, Any)` |
+| `OPEN_DOOR` | `0x30503E81` | `0x1406F9D0D` | `void(Any, Any, Any)` |
+| `OPEN_DOOR_DIRECTION` | `0xAACB4435` | `0x1406F9D23` | `void(Any, Any)` |
+| `CLOSE_DOOR` | `0x075B1736` | `0x1406F9D65` | `void(Any, Any)` |
+
+PC `doorkick.c` obtains an object reference, calls
+`FIND_NEAREST_DOOR(&position, 1.0f)`, then calls `OPEN_DOOR_DIRECTION` and
+`SET_DOOR_CURRENT_SPEED`. Other PC scripts call `FIND_NEAREST_DOOR` with a
+position reference and a radius such as `2.0f` or `10.0f`, then guard use with
+`IS_DOOR_VALID`. This verifies a nearby-door query and common call order, not
+an all-doors enumeration API or stronger native parameter types.
+
+## Nearby NPCs and actors
+
+### ScriptHook actor enumeration helper
+
+`worldGetAllActors(int* arr, int size) -> int` is an SDK export declared in
+`sdk/inc/main.h:94`; it is **not** a game native and has no native hash or
+RDR.exe native-registration site. The SDK's nearby example fills an actor
+array, checks `IS_ACTOR_VALID`, skips the local player, and then processes the
+remaining handles. Filter those handles by `GET_POSITION` for a radius query.
+This helper supersedes the earlier assumption that the bundled SDK had no
+generic actor enumeration API.
+
+### Verified native calls
+
+| Native | Hash | Local registration VA | Declared signature |
+|---|---:|---:|---|
+| `CREATE_ACTORSET_IN_LAYOUT` | `0x009DFC82` | `0x140AD6669` | `ActorSet(Layout, const char*, BOOL)` |
+| `IS_ACTORSET_VALID` | `0x76E8975E` | `0x140AD667F` | `BOOL(ActorSet)` |
+| `FIND_NAMED_ACTORSET` | `0x5454B159` | `0x140AD6695` | `ActorSet(const char*)` |
+| `GET_ACTOR_FROM_ACTORSET` | `0xC5202810` | `0x140AD6719` | `Actor(ActorSet, BOOL)` |
+| `GET_ACTORSET_SIZE` | `0xA24F4799` | `0x140AD672F` | `int(ActorSet)` |
+| `IS_ACTOR_VALID` | `0xBA6C3E92` | `0x14027FF5B` | `BOOL(Actor)` |
+| `GET_POSITION` | `0x99BD9D6F` | `0x140AD59DD` | `void(Actor, Vector3*)` |
+| `GET_HEADING` | `0x42DE39F0` | `0x140AD59F3` | `float(Actor)` |
+| `GET_ACTOR_ENUM` | `0x0B28E9EC` | `0x14022ACF9` | `int(Actor)` |
+| `GET_ACTOR_ENUM_STRING` | `0xD98CB6F6` | `0x14022AD0F` | `const char*(Actor)` |
+| `IS_ACTOR_ALIVE` | `0x2F232639` | `0x140AD2AC9` | `BOOL(Actor)` |
+| `IS_ACTOR_DEAD` | `0x0D798FFE` | `0x140AD2ADF` | `BOOL(Actor)` |
+| `GET_ACTOR_HEALTH` | `0xF246F15D` | `0x140AD2B21` | `float(Actor)` |
+| `GET_ACTOR_MAX_HEALTH` | `0xB69A84AF` | `0x140AD2B37` | `float(Actor)` |
+| `CREATE_ACTOR_IN_LAYOUT` | `0x8D67F397` | `0x14022AC75` | `Actor(Layout, const char*, int, Vector2, float, Vector2, float)` |
+| `DESTROY_ACTOR` | `0x8BD21869` | `0x140229BB3` | `void(Actor)` |
+
+The SDK and NativeDB provide the declared types above. PC `train_brain.c` and
+`dueling.c` use actor-set size and actor retrieval together; PC actor-creation
+scripts use `CREATE_ACTOR_IN_LAYOUT`. `GET_ACTOR_ENUM` identifies the game's
+actor enum/archetype, not a model hash.
+
+`LOCATE_ACTOR_OF_TYPE` (`0xA2DEC153`, local registration VA `0x140280037`)
+and `LOCATE_ACTORS_IN_VOLUME` (`0x35C8FD4A`, `0x140229ECB`) are registered,
+but their SDK/NativeDB argument declarations and decompiled high-level calls
+do not establish a safe raw-argument mapping on their own. Use the typed
+`worldGetAllActors` helper for general enumeration unless further evidence
+resolves these signatures.
+
+## World props and objects
+
+| Native | Hash | Local registration VA | Declared signature |
+|---|---:|---:|---|
+| `CREATE_OBJECTSET_IN_LAYOUT` | `0x921B5F2B` | `0x140229D29` | `int(Any, Any, Any, Any)` |
+| `LOCATE_PHYSINSTS_OF_PARTIAL_TYPE` | `0xC5E372BC` | `0x1406AE25F` | `int(Any, Any, Any, Any)` |
+| `GET_OBJECTSET_SIZE` | `0xE09DE8A0` | `0x140229D6B` | `int(Any)` |
+| `GET_OBJECT_FROM_OBJECTSET` | `0xBF680846` | `0x140229D81` | `Any(Any, Any)` |
+| `GET_INDEXED_OBJECT_IN_OBJECTSET` | `0x50D39153` | `0x140229DAD` | `int(Any, Any)` |
+| `DESTROY_OBJECTSET` | `0x3A71A589` | `0x140229E1B` | `void(Any)` |
+| `GET_PHYSINST_FROM_OBJECT` | `0xDB70DF0C` | `0x14027B400` | `int(Object)` |
+| `GET_OBJECT_MODEL_NAME` | `0x5C4262F9` | `0x140229633` | `const char*(Object)` |
+| `GET_OBJECT_POSITION` | `0x31201B4C` | `0x14022A7A5` | `int(Object, Vector3*)` |
+| `GET_OBJECT_ORIENTATION` | `0x27B7D6D6` | `0x14022A86B` | `void(Object, Vector3*)` |
+| `SET_OBJECT_POSITION` | `0xC5D796F8` | `0x14022A897` | `int(Object, Vector2, float)` |
+| `SET_OBJECT_ORIENTATION` | `0xC8A4EE74` | `0x14022A8C3` | `int(Object, Vector2, float)` |
+| `CREATE_PROP_IN_LAYOUT` | `0xE351587D` | `0x140229977` | `Object(Layout, const char*, const char*, Vector2, float, Vector2, float, BOOL)` |
+
+PC `dueling.c` demonstrates the sequence: create an object set, call
+`LOCATE_PHYSINSTS_OF_PARTIAL_TYPE(&set, &volume, "", 1)`, process the result,
+then destroy the set. PC `passenger_camp.c` and `agaveviejo.c` call
+`GET_INDEXED_OBJECT_IN_OBJECTSET(index, &set)`. PC `traincarbox01_gringo.c`
+creates props with a model path, position, orientation, and final boolean.
+Together these verify volume-scoped physical-instance discovery and object-set
+iteration, not unrestricted enumeration of every world prop.
+
+## Ragdoll, incapacitation, and death
+
+| Native | Hash | Local registration VA | Declared signature |
+|---|---:|---:|---|
+| `IS_ACTOR_RAGDOLL` | `0x3918D335` | `0x140AD2AF5` | `BOOL(Actor)` |
+| `IS_ACTOR_ALIVE` | `0x2F232639` | `0x140AD2AC9` | `BOOL(Actor)` |
+| `IS_ACTOR_DEAD` | `0x0D798FFE` | `0x140AD2ADF` | `BOOL(Actor)` |
+| `KILL_ACTOR` | `0x8B08ECA2` | `0x140AD2A9D` | `void(Actor)` |
+| `ACTOR_REPAIR_INCAPACITATION` | `0x437588E6` | `0x140AD6207` | `int(Any)` |
+
+PC `wrestlebull.c` uses `IS_ACTOR_RAGDOLL` as a predicate. PC `rcm_merchant2.c`
+checks `GET_ACTOR_INCAPACITATED`, then calls `ACTOR_REPAIR_INCAPACITATION`
+before resuming a task sequence; this is recovery, not activation.
+`GET_ACTOR_INCAPACITATED` (`0xEE4E2461`, local site `0x140AD621D`) is registered
+and declared by the SDK/NativeDB as `int(Any, Any, Any, Any)`, but PC scripts
+call it with one actor reference. Its exact invocation signature is therefore
+unresolved here. No direct ragdoll activation/force native was verified from
+the SDK, NativeDB, local registrations, or the inspected PC script calls.
+
+## Raw ScriptHook invocation
+
+The SDK exports `nativeInit(UINT64)`, `nativePush64(UINT64)`, and
+`nativeCall()` in `sdk/inc/main.h:18-20`. `sdk/inc/nativeCaller.h` implements
+`invoke<R>(UINT64 hash, args...)` by initializing the hash, pushing each
+argument, then calling `nativeCall`. Thus a verified 32-bit native hash can be
+zero-extended and invoked through the SDK; this does not verify an unknown
+signature. Calls must still use the SDK's script invocation context and the
+verified argument and return types.

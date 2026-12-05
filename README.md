@@ -10,8 +10,9 @@ replacement for the original multiplayer code.
 
 Working:
 
-* UDP session over LAN, Radmin/VPN or direct IP — protocol **v2** (`Hello` / `Welcome` /
-  `Spawn` / `State` / `Event`). Both players must run the same build.
+* UDP session over LAN, Radmin/VPN or direct IP — protocol **v3** (`Hello` / `Welcome` /
+  `Spawn` / `State` / `Event` / `Heartbeat`). Heartbeats keep a solo waiting session alive and
+  prevent one client from being re-seated as its own second player. Both players must run the same build.
 * **ped variation sync** — the peer's real model and variation travel on the wire, so any
   ped the build can stream is replicated, not just the ten entries in the picker. An outfit
   change is a variation write, not a respawn: the actor, blip and weapon survive it.
@@ -23,8 +24,8 @@ Working:
 * **playout clock** — the replica renders on the sender's own fixed-rate tick, about 100 ms behind,
   instead of on "time since the last packet arrived". Arrival jitter was what the old teleport
   threshold existed to hide; snapping is now reserved for real discontinuities.
-* **reliable events** — `ShotFired` / `Died` are resent every 120 ms until the peer acknowledges
-  them in its next snapshot (echo padded, at most 6 attempts, then dropped).
+* **reliable events** — shots, death, normalized health, and damage-to-peer updates are resent
+  every 120 ms until acknowledged in the peer's next snapshot (at most 6 attempts).
 * position, heading, gait, aim, weapon, frozen state, name tags, friend blips, HUD
 * character selection on both sides (John, Jack, Bonnie, Landon, Irish, Uncle, outfits)
 * headless relay server with transfer stats:
@@ -37,9 +38,9 @@ Rough:
 
 * the remote actor is still driven by script natives (`MoveTo`, `Teleport`); animation phase and
   foot placement never match, and movement has to be corrected once the error is real
-* **damage is not shared** — you cannot hurt the peer and the peer cannot hurt you. The replica
-  stays invulnerable; a death event is passed through so the HUD reports it
-* mounts, ragdolls, whistling for a horse and door/object interaction are not synchronised
+* health changes and damage to the remote replica are relayed; hit attribution, limb damage,
+  hit reactions and ragdoll control are not yet synchronized
+* mounts, whistling for a horse, NPCs and door/object interactions are not synchronized
 * missions/quests are not synchronised; both players share one world state
 
 Parked research: [`recon/RAGE_NET_SALVAGE.md`](recon/RAGE_NET_SALVAGE.md) maps the

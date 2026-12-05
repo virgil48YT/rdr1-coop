@@ -10,17 +10,19 @@ inline constexpr u16 Port = 27015;
 inline constexpr u64 ConnectTimeoutMs = 8000;
 inline constexpr u32 TargetBuild = 49788435;
 inline constexpr u32 Magic = 0x31434452;
-// v2: sends the sender's tick with every snapshot, batches three snapshots per
+// v3: adds a challenge-bound heartbeat and reliable health/damage events to v2.
+// v2 sends the sender's tick with every snapshot, batches three snapshots per
 // datagram so a single loss is invisible, carries the ped model/variation
 // instead of a fixed-list index, adds the activity word (posture, drawn
 // weapon) and a reliable event channel acknowledged by the peer's snapshot.
-inline constexpr u16 Version = 2;
+inline constexpr u16 Version = 3;
 inline constexpr u8 SnapshotsPerPacket = 3;
 inline constexpr u64 StateSendIntervalMs = SenderTickIntervalMs;
+inline constexpr u64 HeartbeatIntervalMs = 1000;
 inline constexpr u64 PlayoutDelayMs = 100;
 inline constexpr u64 ResendEventMs = 120;
 inline constexpr unsigned EventAttempts = 6;
-enum class Message : u8 { Hello = 1, Welcome, Spawn, State, Event };
+enum class Message : u8 { Hello = 1, Welcome, Spawn, State, Event, Heartbeat };
 enum class Mode { Offline, Host, Guest };
 struct Character {
     const char* name;
@@ -47,7 +49,9 @@ inline constexpr u16 LivePoseFlags = Aiming | GoldWeapon | Frozen | TestPartner;
 inline constexpr u16 Crouched = 1, Drawn = 2, Sprinting = 4, Mounted = 8;
 inline constexpr u16 LiveActivity = Crouched | Drawn | Sprinting | Mounted;
 
-enum class EventKind : u8 { ShotFired = 1, Died = 2, Reloaded = 3, Whistled = 4 };
+enum class EventKind : u8 {
+    ShotFired = 1, Died = 2, Reloaded = 3, Whistled = 4, Health = 5, Damage = 6
+};
 struct Event {
     u32 id{};
     EventKind kind{};
@@ -120,11 +124,15 @@ inline std::optional<Datagram> encode(const MessageData& data) {
         writer.put(data.ackEvent, 4);
     } else if (data.kind == Message::Event) {
         if (!data.event.id || data.event.kind < EventKind::ShotFired ||
-            data.event.kind > EventKind::Whistled) return {};
+            data.event.kind > EventKind::Damage) return {};
+        if ((data.event.kind == EventKind::Health || data.event.kind == EventKind::Damage) &&
+            (data.event.first < 0 || data.event.first > 1000 || data.event.second)) return {};
         writer.put(data.event.id, 4);
         writer.put(static_cast<u8>(data.event.kind), 1);
         writer.put(static_cast<u16>(data.event.first), 2);
         writer.put(static_cast<u16>(data.event.second), 2);
+    } else if (data.kind == Message::Heartbeat) {
+        if (!data.guest || !data.host || data.serial) return {};
     }
     return writer.packet;
 }
@@ -180,14 +188,19 @@ inline std::optional<MessageData> decode(std::span<const u8> bytes) {
             if (!data.host || reader.bytes.size() != 9) return {};
             data.event.id = reader.scalar<u32>();
             const auto kind = reader.scalar<u8>();
-            if (!data.event.id || kind < u8(EventKind::ShotFired) || kind > u8(EventKind::Whistled))
+            if (!data.event.id || kind < u8(EventKind::ShotFired) || kind > u8(EventKind::Damage))
                 return {};
             data.event.kind = static_cast<EventKind>(kind);
             data.event.first = static_cast<i16>(reader.get(2));
             data.event.second = static_cast<i16>(reader.get(2));
             if (data.event.kind == EventKind::ShotFired && !knownWeapon(data.event.first)) return {};
+            if ((data.event.kind == EventKind::Health || data.event.kind == EventKind::Damage) &&
+                (data.event.first < 0 || data.event.first > 1000 || data.event.second)) return {};
             break;
         }
+        case Message::Heartbeat:
+            if (!data.host || data.serial || !reader.bytes.empty()) return {};
+            break;
         default: return {};
     }
     return data;

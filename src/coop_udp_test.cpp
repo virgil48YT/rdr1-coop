@@ -123,6 +123,38 @@ int main() {
         return 13;
     }
 
+    if (!guest.queueEvent(EventKind::Damage, 725, 0)) return 21;
+    bool damageDelivered{};
+    for (unsigned i = 0; i < 40 && !damageDelivered; ++i, t += 33) {
+        guest.poll(t, second);
+        host.poll(t, first);
+        for (const auto& event : host.takeEvents())
+            if (event.kind == EventKind::Damage && event.first == 725) damageDelivered = true;
+        Sleep(1);
+    }
+    if (!damageDelivered) {
+        std::cerr << "Damage event not delivered\n";
+        return 22;
+    }
+    for (unsigned i = 0; i < 4; ++i, t += 33) { guest.poll(t, second); host.poll(t, first); }
+    if (guest.pendingEvents()) return 23;
+
+    if (!guest.queueEvent(EventKind::Health, 725, 0)) return 24;
+    bool healthDelivered{};
+    for (unsigned i = 0; i < 40 && !healthDelivered; ++i, t += 33) {
+        guest.poll(t, second);
+        host.poll(t, first);
+        for (const auto& event : host.takeEvents())
+            if (event.kind == EventKind::Health && event.first == 725) healthDelivered = true;
+        Sleep(1);
+    }
+    if (!healthDelivered) {
+        std::cerr << "Health event not delivered\n";
+        return 25;
+    }
+    for (unsigned i = 0; i < 4; ++i, t += 33) { guest.poll(t, second); host.poll(t, first); }
+    if (guest.pendingEvents()) return 26;
+
     // Reject malformed tags before they can select a native actor enum.
     auto invalid = encode({Message::Hello, 1, 0, 0, 0, {}, 0, {}}).value();
     invalid.bytes[4] = 9; // wrong protocol version

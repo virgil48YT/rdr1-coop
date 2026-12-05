@@ -2,6 +2,7 @@
 #if defined(COOP_CHECK_GNS)
 #include "coop_gns.hpp"
 #endif
+#include "coop_live.hpp"
 #include "coop_session.hpp"
 #include <algorithm>
 #include <cmath>
@@ -65,6 +66,31 @@ int main() {
     require(findUnique(section, unique) == 1, "unique pattern");
     require(!findUnique(section, ambiguous), "ambiguous pattern");
     require(newer(1, 0xffffffffu) && !newer(0xffffffffu, 1), "serial wrap");
+
+    coop::live::MessageData heartbeat{};
+    heartbeat.kind = coop::live::Message::Heartbeat;
+    heartbeat.guest = 17;
+    heartbeat.host = 29;
+    const auto heartbeatPacket = coop::live::encode(heartbeat);
+    require(heartbeatPacket.has_value(), "heartbeat encoding");
+    const auto decodedHeartbeat = coop::live::decode(heartbeatPacket->view());
+    require(decodedHeartbeat && decodedHeartbeat->kind == coop::live::Message::Heartbeat &&
+            decodedHeartbeat->guest == heartbeat.guest && decodedHeartbeat->host == heartbeat.host,
+            "heartbeat round trip");
+    heartbeat.host = 0;
+    require(!coop::live::encode(heartbeat), "unauthenticated heartbeat rejected");
+    coop::live::MessageData healthEvent{};
+    healthEvent.kind = coop::live::Message::Event;
+    healthEvent.guest = 17;
+    healthEvent.host = 29;
+    healthEvent.event = {1, coop::live::EventKind::Health, 725, 0};
+    const auto healthPacket = coop::live::encode(healthEvent);
+    require(healthPacket.has_value(), "health event encoding");
+    const auto decodedHealth = coop::live::decode(healthPacket->view());
+    require(decodedHealth && decodedHealth->event == healthEvent.event,
+            "health event round trip");
+    healthEvent.event.first = 1001;
+    require(!coop::live::encode(healthEvent), "out-of-range health event rejected");
 
     MotionHistory motion;
     Pose first{};

@@ -71,11 +71,32 @@ constexpr UINT64 AddBlip = 0xEFB9362F, BlipValid = 0xDCC10BA9, RemoveBlip = 0xD8
 constexpr UINT64 BlipName = 0xDC249B12, Project = 0xBB3CDF72;
 constexpr UINT64 IsPaused = 0x57246C02, CutscenePlaying = 0xA61FA36B, IsMounted = 0xA3AB3708;
 constexpr UINT64 IsCrouching = 0xF6BF4242, IsWeaponDrawn = 0xAB5FB5AC, IsDead = 0x0D798FFE;
+constexpr UINT64 ActorHealth = 0xF246F15D, ActorMaxHealth = 0xB69A84AF;
+constexpr UINT64 SetActorHealth = 0xFA090024;
 constexpr UINT64 LeftMouse = 0x7D4535A1;
 constexpr UINT64 TaskCrouch = 0x616C803C, TaskDrawWeapon = 0xDB5F6B35;
 }
 
 bool valid(Actor actor) { return actor && native<BOOL>(N::ActorValid, actor); }
+std::optional<u16> actorHealthPermille(Actor actor) {
+    if (!valid(actor)) return {};
+    const auto maximum = native<float>(N::ActorMaxHealth, actor);
+    const auto health = native<float>(N::ActorHealth, actor);
+    if (!std::isfinite(maximum) || maximum <= 0.f || !std::isfinite(health)) return {};
+    return static_cast<u16>(std::lround(std::clamp(health / maximum, 0.f, 1.f) * 1000.f));
+}
+
+bool setActorHealthPermille(Actor actor, u16 health, bool onlyDecrease) {
+    if (!valid(actor) || health > 1000) return false;
+    const auto maximum = native<float>(N::ActorMaxHealth, actor);
+    const auto current = native<float>(N::ActorHealth, actor);
+    if (!std::isfinite(maximum) || maximum <= 0.f || !std::isfinite(current)) return false;
+    const auto target = maximum * (static_cast<float>(health) / 1000.f);
+    if (onlyDecrease && target >= current) return true;
+    native<void>(N::SetActorHealth, actor, target);
+    return true;
+}
+
 Actor playerActor() {
     // On this PC build the handler reads the local story controller directly.
     // GET_LOCAL_SLOT looks for a network slot, which is absent in Story Mode.
@@ -190,7 +211,8 @@ public:
     }
 
     void update(u64 now, const RenderPose& pose, const Sample& state, Actor local,
-                Vector3 localPos, const char* tag, const std::filesystem::path& path) {
+                Vector3 localPos, UdpSession& network, const char* tag,
+                const std::filesystem::path& path) {
         Vector3 dst{pose.position[0], pose.position[1], pose.position[2]};
         if (!local || !valid(local) || !finite(localPos) || !finite(dst) ||
             (dst.x == 0.f && dst.y == 0.f && dst.z == 0.f) ||
@@ -246,6 +268,14 @@ public:
                 }
             }
             return;
+        }
+        if (const auto health = actorHealthPermille(actor_)) {
+            if (*health < lastRemoteHealth_) {
+                if (network.queueEvent(EventKind::Damage, static_cast<i16>(*health), 0))
+                    lastRemoteHealth_ = *health;
+            } else if (*health > lastRemoteHealth_) {
+                lastRemoteHealth_ = *health;
+            }
         }
         const bool aims = (pose.flags & Aiming) && state.weapon >= 0;
         const bool frozen = (pose.flags & Frozen) != 0;
@@ -347,6 +377,14 @@ private:
         aiming_ = gold_ = moving_ = crouched_ = drawn_ = false;
         nextAim_ = nextEquip_ = nextMove_ = nextPosture_ = nextDraw_ = 0;
         lastHeading_ = NAN;
+        lastRemoteHealth_ = 1000;
+    }
+
+    bool applyHealth(u16 health) {
+        if (!actor_ || !valid(actor_)) return false;
+        if (!setActorHealthPermille(actor_, health, false)) return false;
+        lastRemoteHealth_ = health;
+        return true;
     }
 
     bool load(u64 now, i16 model, i16 variation, Vector3 dst, float heading, Actor local,
@@ -403,8 +441,9 @@ private:
         actor_ = spawned;
         model_ = static_cast<i16>(actualModel);
         variation_ = static_cast<i16>(actualOutfit);
+        lastRemoteHealth_ = actorHealthPermille(actor_).value_or(1000);
         alternate_ = !alternate_;
-        native<void>(N::Invulnerable, actor_, TRUE);
+        native<void>(N::Invulnerable, actor_, FALSE);
         native<void>(N::AllowBump, actor_, FALSE);
         native<void>(N::SetDrawActor, actor_, TRUE);
         native<void>(N::SetHeading, actor_, heading, FALSE);
@@ -452,6 +491,7 @@ private:
     u64 respawnAt_{}, nextDiag_{}, nextSnapLog_{};
     u16 attachmentRevision_{};
     bool attachmentKnown_{};
+    u16 lastRemoteHealth_{1000};
 };
 std::optional<Sample> capture(Actor actor, Mode mode) {
     if (!actor || !valid(actor)) return {};
@@ -576,10 +616,12 @@ public:
         for (auto key : keys) handleKey(key, local, canPlay, now);
         if (canPlay) applySelection(local, now);
 
+        syncHealth(local, now);
         network_.poll(now, local && !cutscene && network_.mode() != Mode::Offline
             ? capture(local, network_.mode()) : std::nullopt);
         ingest();
-        for (const auto& event : network_.takeEvents()) handleEvent(event, now);
+        for (const auto& event : network_.takeEvents()) handleEvent(event, local, now);
+        applyPendingDamage(local);
         if (canPlay) render(local, now);
         if (hud_) overlay(local, now);
     }
@@ -695,6 +737,10 @@ private:
         serial_.reset();
         lastConnected_ = false;
         generation_ = network_.generation();
+        remoteHealth_.reset();
+        remoteHealthPending_ = false;
+        pendingDamage_.reset();
+        localHealthKnown_ = false;
     }
 
     void applySelection(Actor local, u64 now) {
@@ -726,7 +772,7 @@ private:
                native<int>(N::WeaponInHand, actor) >= 0;
     }
 
-    void handleEvent(const Event& event, u64 now) {
+    void handleEvent(const Event& event, Actor local, u64 now) {
         switch (event.kind) {
             case EventKind::ShotFired:
                 shotFlash_ = now + 1200;
@@ -735,12 +781,44 @@ private:
                     log(log_, "Peer fired weapon %d", int(event.first));
                 }
                 break;
+            case EventKind::Health:
+                remoteHealth_ = static_cast<u16>(event.first);
+                remoteHealthPending_ = !replica_.applyHealth(*remoteHealth_);
+                break;
+            case EventKind::Damage:
+                if (!setActorHealthPermille(local, static_cast<u16>(event.first), true))
+                    pendingDamage_ = std::min(pendingDamage_.value_or(1000),
+                                              static_cast<u16>(event.first));
+                break;
             case EventKind::Died:
                 log(log_, "Peer died");
                 feedback_ = "Player 2 is down.";
+                remoteHealth_ = 0;
+                remoteHealthPending_ = !replica_.applyHealth(0);
                 break;
             default: break;
         }
+    }
+
+    void syncHealth(Actor local, u64 now) {
+        if (!network_.connected()) {
+            localHealthKnown_ = false;
+            nextHealthAt_ = 0;
+            return;
+        }
+        const auto health = actorHealthPermille(local);
+        if (!health || (localHealthKnown_ && *health == localHealth_ && now < nextHealthAt_))
+            return;
+        if (network_.queueEvent(EventKind::Health, static_cast<i16>(*health), 0)) {
+            localHealth_ = *health;
+            localHealthKnown_ = true;
+            nextHealthAt_ = now + 2000;
+        }
+    }
+
+    void applyPendingDamage(Actor local) {
+        if (pendingDamage_ && setActorHealthPermille(local, *pendingDamage_, true))
+            pendingDamage_.reset();
     }
 
     void ingest() {
@@ -748,6 +826,10 @@ private:
             replica_.reset();
             history_ = {};
             serial_.reset();
+            remoteHealth_.reset();
+            remoteHealthPending_ = false;
+            pendingDamage_.reset();
+            localHealthKnown_ = false;
             generation_ = network_.generation();
             if (network_.timedOut())
                 log(log_, "No server reply from %s:%hu within %llu ms", server_.c_str(),
@@ -782,7 +864,9 @@ private:
                                           static_cast<float>(StateSendIntervalMs) / 1000.f);
         if (!pose) return;
         const auto tag = state->pose.flags & TestPartner ? "Test partner" : "Player 2";
-        replica_.update(now, *pose, *state, local, position(local), tag, log_);
+        replica_.update(now, *pose, *state, local, position(local), network_, tag, log_);
+        if (remoteHealthPending_ && replica_.actor())
+            remoteHealthPending_ = !replica_.applyHealth(*remoteHealth_);
         nameTag(replica_.actor(), tag);
     }
 
@@ -844,8 +928,11 @@ private:
     u32 generation_{};
     u16 active_{NoCharacter}, requested_{NoCharacter};
     i16 remoteModel_{-1}, remoteVariation_{-1};
-    u64 nextShotEvent_{}, shotFlash_{}, nextShotLog_{};
-    bool localDead_{};
+    std::optional<u16> remoteHealth_;
+    std::optional<u16> pendingDamage_;
+    u16 localHealth_{1000};
+    u64 nextHealthAt_{}, nextShotEvent_{}, shotFlash_{}, nextShotLog_{};
+    bool localDead_{}, localHealthKnown_{}, remoteHealthPending_{};
     std::size_t row_{};
     bool hud_{true}, replaceAddress_{true}, switched_{}, lastConnected_{};
 };
