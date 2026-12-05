@@ -216,6 +216,13 @@ bool correctBuild(const std::filesystem::path& image) {
 class Replica {
 public:
     Actor actor() const { return actor_; }
+    bool applyHealth(u16 health) {
+        if (!actor_ || !valid(actor_)) return false;
+        if (!setActorHealthPermille(actor_, health, false)) return false;
+        lastRemoteHealth_ = health;
+        return true;
+    }
+
     void reset() {
         clearActor();
         if (layout_ && native<BOOL>(N::ObjectValid, layout_)) native<void>(N::DestroyLayout, layout_);
@@ -565,13 +572,6 @@ private:
         nextAim_ = nextEquip_ = nextMove_ = nextPosture_ = nextDraw_ = 0;
         lastHeading_ = NAN;
         lastRemoteHealth_ = 1000;
-    }
-
-    bool applyHealth(u16 health) {
-        if (!actor_ || !valid(actor_)) return false;
-        if (!setActorHealthPermille(actor_, health, false)) return false;
-        lastRemoteHealth_ = health;
-        return true;
     }
 
     bool load(u64 now, i16 model, i16 variation, Vector3 dst, float heading, Actor local,
