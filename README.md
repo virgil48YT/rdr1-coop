@@ -51,15 +51,16 @@ library at all, so the transport provider is genuinely absent.
 ## Requirements
 
 * Red Dead Redemption 1 PC, build `1.0.42.49788435` (checked at load; other builds are refused)
-* [ScriptHookRDR](https://github.com/youneedsomemilk/RDR1-Example-Script) — **not included**
-  You need its `inc/` headers and `lib/ScriptHookRDR.lib` to build
+* [ScriptHookRDR SDK](https://github.com/youneedsomemilk/RDR1-Example-Script) — included as
+  `third_party/ScriptHookRDR/ScriptHookRDR-SDK.zip`; the archive contains its headers and library
 * MSVC 2022 (x64) and CMake 3.20+
 * MinHook (vendored upstream, not included): `git clone --depth 1 https://github.com/TsudaKageyu/minhook third_party/minhook`
 
 ## Build
 
-```bash
-cmake -S . -B build -G "Visual Studio 17 2022" -A x64 -DRDR_SDK=/path/to/ScriptHook-example
+```powershell
+Expand-Archive -LiteralPath third_party/ScriptHookRDR/ScriptHookRDR-SDK.zip -DestinationPath build/sdk -Force
+cmake -S . -B build -G "Visual Studio 17 2022" -A x64 -DRDR_SDK=build/sdk/sdk
 cmake --build build --config Release
 ```
 
@@ -67,8 +68,6 @@ Output: `build/Release/RDRCoop.asi`. Copy it to `<game>/plugins/`.
 
 The Windows x64 build, UDP tests and GitHub Release are automated by
 `.github/workflows/build-release.yml`, which runs only when manually dispatched from Actions.
-Configure repository variables `RDR_SDK_REPOSITORY` and `RDR_SDK_REF` (a full commit SHA) to the
-ScriptHookRDR SDK repository; private SDK repositories also need the `RDR_SDK_TOKEN` secret.
 Dispatching on a version tag publishes that tag; dispatching on a branch publishes a
 `build-<short-sha>` release. C/C++ compilation uses `sccache` with the GitHub Actions cache so
 unchanged compiler outputs can be reused on later runs.
