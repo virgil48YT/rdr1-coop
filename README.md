@@ -129,8 +129,8 @@ Controls:
 | `Enter` | edit IP / join / use selection |
 | `Esc` | cancel IP editing or close the HUD |
 
-While the HUD is visible, keyboard input is reserved for its controls so game binds do not also
-fire; press `F9` to hide the HUD and restore normal gameplay input.
+While the HUD is visible, keyboard and mouse input are reserved so game binds do not also fire;
+press `F9` to hide the HUD and restore normal gameplay input.
 
 Logs go to `<game>/RDRCoop.log`.
 

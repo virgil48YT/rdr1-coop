@@ -114,6 +114,7 @@ std::atomic_bool addressEditingForInput{};
 std::atomic_bool multiplayerForInput{};
 std::array<std::atomic_bool, 256> consumedMenuKeys{};
 HHOOK menuKeyboardHook{};
+HHOOK menuMouseHook{};
 DWORD menuKeyboardThread{};
 HMODULE pluginModule{};
 
@@ -1985,21 +1986,37 @@ LRESULT CALLBACK menuKeyboardProc(int code, WPARAM key, LPARAM details) {
     return CallNextHookEx(nullptr, code, key, details);
 }
 
+LRESULT CALLBACK menuMouseProc(int code, WPARAM message, LPARAM details) {
+    if (code == HC_ACTION && menuVisibleForInput.load(std::memory_order_relaxed)) return 1;
+    return CallNextHookEx(nullptr, code, message, details);
+}
+
 DWORD updateMenuKeyboardHook() {
     HWND foreground = GetForegroundWindow();
     if (!foreground) return 0;
     DWORD process{};
     const DWORD thread = GetWindowThreadProcessId(foreground, &process);
     if (!thread || process != GetCurrentProcessId()) return 0;
-    if (menuKeyboardHook && thread == menuKeyboardThread) return 0;
-    if (menuKeyboardHook) {
-        if (!UnhookWindowsHookEx(menuKeyboardHook)) return GetLastError();
-        menuKeyboardHook = nullptr;
-        menuKeyboardThread = 0;
+    if (thread != menuKeyboardThread) {
+        if (menuKeyboardHook) {
+            if (!UnhookWindowsHookEx(menuKeyboardHook)) return GetLastError();
+            menuKeyboardHook = nullptr;
+        }
+        if (menuMouseHook) {
+            if (!UnhookWindowsHookEx(menuMouseHook)) return GetLastError();
+            menuMouseHook = nullptr;
+        }
+        menuKeyboardThread = thread;
     }
     if (!pluginModule) return ERROR_MOD_NOT_FOUND;
-    menuKeyboardHook = SetWindowsHookExW(WH_KEYBOARD, menuKeyboardProc, pluginModule, thread);
-    if (!menuKeyboardHook) return GetLastError();
+    if (!menuKeyboardHook) {
+        menuKeyboardHook = SetWindowsHookExW(WH_KEYBOARD, menuKeyboardProc, pluginModule, thread);
+        if (!menuKeyboardHook) return GetLastError();
+    }
+    if (!menuMouseHook) {
+        menuMouseHook = SetWindowsHookExW(WH_MOUSE, menuMouseProc, pluginModule, thread);
+        if (!menuMouseHook) return GetLastError();
+    }
     menuKeyboardThread = thread;
     return 0;
 }
@@ -2044,6 +2061,7 @@ BOOL APIENTRY DllMain(HMODULE instance, DWORD reason, LPVOID reserved) {
         scriptRegister(instance, scriptMain);
     } else if (reason == DLL_PROCESS_DETACH && !reserved) {
         if (menuKeyboardHook) UnhookWindowsHookEx(menuKeyboardHook);
+        if (menuMouseHook) UnhookWindowsHookEx(menuMouseHook);
         scriptUnregister(instance);
     }
     return TRUE;
