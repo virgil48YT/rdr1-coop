@@ -256,7 +256,13 @@ private:
                 peer->lastSeen = now;
             } else if (!peer && sameGuest) {
                 peer = sameGuest;
+                // A restarted sender begins at tick zero; keep its challenge but discard old stream state.
+                const auto guest = peer->guest;
+                const auto challengeValue = peer->challenge;
+                *peer = {};
                 peer->address = from;
+                peer->guest = guest;
+                peer->challenge = challengeValue;
                 peer->lastSeen = now;
             } else if (!peer && seat) {
                 const auto nonce = challenge();
