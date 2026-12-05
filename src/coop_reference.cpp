@@ -4,6 +4,7 @@
 #endif
 #include "coop_session.hpp"
 #include <algorithm>
+#include <cmath>
 #include <cstdlib>
 #include <deque>
 #include <iostream>
@@ -85,6 +86,25 @@ int main() {
     const auto newAttachment = motion.sample(14.0, 125.0);
     require(motion.size() == 1 && !oldAttachment && newAttachment &&
             newAttachment->parent == 11, "attachment history reset");
+    MotionHistory jittered;
+    Pose p0 = first, p2 = first, p5 = first;
+    require(quantizePosition({0.f, 0.f, 0.f}, p0.cell, p0.positionCm) &&
+            quantizePosition({2.f, 0.f, 0.f}, p2.cell, p2.positionCm) &&
+            quantizePosition({5.f, 0.f, 0.f}, p5.cell, p5.positionCm),
+            "jitter history points");
+    require(jittered.push(100u, p0) && jittered.push(102u, p2) &&
+            jittered.push(105u, p5), "jittered sender ticks");
+    const auto senderStep = static_cast<float>(SenderTickIntervalMs) / 1000.f;
+    const auto jitterMidpoint = jittered.sample(103u, 0.5f, senderStep);
+    require(jitterMidpoint && std::abs(jitterMidpoint->position[0] - 3.5f) < 0.01f,
+            "interpolation across jitter and dropped ticks");
+    Pose teleport = p5;
+    require(quantizePosition({15.f, 0.f, 0.f}, teleport.cell, teleport.positionCm) &&
+            jittered.push(106u, teleport) && jittered.size() == 1,
+            "large teleport history reset");
+    const auto afterTeleport = jittered.sample(106u, 0.f, senderStep);
+    require(afterTeleport && std::abs(afterTeleport->position[0] - 15.f) < 0.01f,
+            "large teleport sampled without stale interpolation");
     Loop hostWire(0), clientWire(1);
     hostWire.remote = &clientWire;
     clientWire.remote = &hostWire;

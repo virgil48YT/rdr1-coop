@@ -7,9 +7,10 @@
 using namespace coop;
 using namespace coop::live;
 
-Sample player(Entity id, u16 index, i16 weapon) {
+Sample player(Entity id, i16 model, i16 variation, i16 weapon) {
     Sample sample{};
-    sample.character = index;
+    sample.model = model;
+    sample.variation = variation;
     sample.weapon = weapon;
     sample.pose.id = id;
     sample.pose.rotation = packRotation({0.f, 0.f, 0.f, 1.f}).value();
@@ -19,58 +20,7 @@ Sample player(Entity id, u16 index, i16 weapon) {
     return sample;
 }
 
-bool motionChecks() {
-    auto sample = player(2, 3, 8);
-    ReceivedSamples received;
-    if (!received.push(10, 1000, 1050, sample) ||
-        received.push(9, 967, 1051, sample) ||
-        !received.push(11, 1033, 1052, sample)) return false;
-    const auto ordered = received.drain();
-    if (ordered.size() != 2 || ordered[0].serial != 10 || ordered[1].serial != 11)
-        return false;
-
-    RemoteClock clock;
-    MotionHistory history;
-    std::array<double, 16> mapped{};
-    for (unsigned i = 0; i < mapped.size(); ++i) {
-        const auto senderTime = 5000u + i * 33u;
-        const auto jitter = static_cast<int>(i % 3) * 5 - 5;
-        const auto receiveTime = static_cast<u64>(static_cast<int>(senderTime + 250u) + jitter);
-        clock.observe(senderTime, receiveTime);
-        mapped[i] = clock.map(senderTime);
-        auto point = player(2, 3, 8);
-        if (!quantizePosition({-2171.f + i * 0.1f, 23.f, 2592.f},
-                              point.pose.cell, point.pose.positionCm)) return false;
-        point.pose.velocityCms[0] = 300;
-        if (i % 5 != 0 && !history.push(mapped[i], point.pose)) return false;
-    }
-
-    const auto middle = history.sample((mapped[7] + mapped[9]) * 0.5, 125.0);
-    if (!middle || std::abs(middle->position[0] - (-2170.2f)) > 0.02f) return false;
-
-    const auto latest = mapped[14];
-    const auto extrapolated = history.sample(latest + 100.0, 125.0);
-    if (!extrapolated || std::abs(extrapolated->position[0] - (-2169.3f)) > 0.02f ||
-        history.sample(latest + 126.0, 125.0)) return false;
-
-    const auto oldTime = mapped[7];
-    auto teleported = player(2, 3, 8);
-    if (!quantizePosition({-2000.f, 23.f, 2592.f}, teleported.pose.cell,
-                          teleported.pose.positionCm) ||
-        !history.push(latest + 133.0, teleported.pose) || history.size() != 1 ||
-        history.sample(oldTime, 125.0)) return false;
-    teleported.pose.attachmentRevision = 1;
-    if (!history.push(latest + 166.0, teleported.pose) || history.size() != 1)
-        return false;
-    return true;
-}
-
 int main() {
-    if (!motionChecks()) {
-        std::cerr << "Motion history, timing, ordering, or discontinuity checks failed\n";
-        return 9;
-    }
-
     UdpSession host, guest, extra;
     u16 port = 27015;
     for (; port < 27115; ++port) if (host.open(Mode::Host, "127.0.0.1", port)) break;
@@ -80,7 +30,9 @@ int main() {
         return 1;
     }
 
-    auto first = player(1, 2, 4), second = player(2, 3, 8);
+    auto first = player(1, Characters[0].model, Characters[0].outfit, 4);
+    auto second = player(2, Characters[2].model, Characters[2].outfit, 8);
+    second.activity = Crouched | Drawn;
     u64 t = 100;
     for (unsigned i = 0; i < 80; ++i, t += 33) {
         guest.poll(t, second);
@@ -92,66 +44,123 @@ int main() {
     }
     if (!host.connected() || !guest.connected() || extra.connected() ||
         !host.remote() || !guest.remote() ||
-        host.remote()->character != second.character || guest.remote()->character != first.character ||
+        host.remote()->model != second.model || guest.remote()->model != first.model ||
         host.remote()->weapon != second.weapon || guest.remote()->weapon != first.weapon) {
-        std::cerr << "UDP handshake or first appearance/weapon exchange failed\n";
+        std::cerr << "UDP handshake or first ped/weapon exchange failed\n";
         return 2;
     }
-
-    const auto sentBefore = guest.sentSerial();
-    const auto cadenceStart = t;
-    for (unsigned i = 0; i < 200; ++i) {
-        const auto now = cadenceStart + i * 5;
-        guest.poll(now, second);
-        host.poll(now, first);
+    // Every datagram carries three snapshots, so the first one received after
+    // a quiet spell still has history to interpolate from.
+    if (host.batch().size() < 2) {
+        std::cerr << "Snapshot redundancy missing (" << host.batch().size() << " samples)\n";
+        return 9;
     }
-    const auto sentDuringPolls = guest.sentSerial() - sentBefore;
-    if (sentDuringPolls < 28 || sentDuringPolls > 32) {
-        std::cerr << "State send cadence followed poll rate: " << sentDuringPolls
-                  << " sends in one second\n";
-        return 10;
+    host.takeReceived();
+    const u32 sentBeforeBurst = guest.sentTick();
+    const u64 burstStart = t + 1000;
+    for (unsigned i = 0; i < 100; ++i) {
+        ++second.pose.positionCm[0];
+        guest.poll(burstStart + i, second);
     }
-    t = cadenceStart + 1000;
+    if (guest.sentTick() - sentBeforeBurst != 3) {
+        std::cerr << "State send cadence followed poll rate instead of 34 ms\n";
+        return 15;
+    }
+    host.poll(burstStart + 101, first);
+    const auto burst = host.takeReceived();
+    if (burst.size() != 3) {
+        std::cerr << "Socket burst lost accepted samples: " << burst.size() << '\n';
+        return 16;
+    }
+    for (std::size_t i = 1; i < burst.size(); ++i) {
+        if (burst[i].sample.tick - burst[i - 1].sample.tick != 1) {
+            std::cerr << "Socket burst did not preserve consecutive sender ticks\n";
+            return 17;
+        }
+    }
+    t = burstStart + 136;
 
     for (u16 i = 0; i < Characters.size(); ++i, t += 66) {
-        second.character = i;
+        second.model = static_cast<i16>(Characters[i].model);
+        second.variation = static_cast<i16>(Characters[i].outfit);
+        second.activity = i % 2 ? Crouched : u16(Drawn);
         second.pose.positionCm[0] += 1;
         guest.poll(t, second);
         host.poll(t + 33, first);
-        if (!host.remote() || host.remote()->character != i ||
+        if (!host.remote() || host.remote()->model != Characters[i].model ||
+            host.remote()->variation != Characters[i].outfit ||
+            host.remote()->activity != second.activity ||
             host.remote()->pose.positionCm != second.pose.positionCm ||
             !(host.remote()->pose.flags & Aiming)) {
-            std::cerr << "UDP character cycle or pose update failed at " << i << '\n';
+            std::cerr << "UDP ped cycle or pose update failed at " << i << '\n';
             return 3;
         }
     }
+    // The playout clock must land inside the data we actually have.
+    const auto tick = host.playoutTick(t + 33);
+    if (!tick || tick > host.latestTick() || host.playoutFraction(t + 33) >= 1.f) {
+        std::cerr << "Playout clock out of range: tick " << tick << " latest " << host.latestTick() << '\n';
+        return 10;
+    }
 
-    host.takeReceived();
-    constexpr unsigned BurstSize = 60;
-    for (unsigned i = 0; i < BurstSize; ++i) {
-        t += StateSendIntervalMs;
-        second.pose.positionCm[0] = static_cast<i16>(second.pose.positionCm[0] + 5);
+    // Reliable events: queued on one side, delivered and acknowledged by the other.
+    if (!guest.queueEvent(EventKind::ShotFired, 12, 0)) return 11;
+    bool delivered{};
+    for (unsigned i = 0; i < 40 && !delivered; ++i, t += 33) {
         guest.poll(t, second);
+        host.poll(t, first);
+        for (const auto& event : host.takeEvents())
+            if (event.kind == EventKind::ShotFired && event.first == 12) delivered = true;
+        Sleep(1);
     }
-    host.poll(t + 1, first);
-    const auto burst = host.takeReceived();
-    if (burst.size() != BurstSize) {
-        std::cerr << "UDP burst lost accepted samples: " << burst.size()
-                  << " of " << BurstSize << '\n';
-        return 11;
+    if (!delivered) {
+        std::cerr << "Reliable event not delivered\n";
+        return 12;
     }
-    MotionHistory burstHistory;
-    RemoteClock burstClock;
-    if (!burst.empty())
-        burstClock.observe(burst.back().senderTimeMs, burst.back().receivedAt);
-    for (const auto& entry : burst)
-        if (!burstHistory.push(burstClock.map(entry.senderTimeMs),
-                               entry.sample.pose)) return 12;
-    if (burstHistory.size() != BurstSize) return 13;
+    for (unsigned i = 0; i < 4; ++i, t += 33) { guest.poll(t, second); host.poll(t, first); }
+    if (guest.pendingEvents()) {
+        std::cerr << "Event not acknowledged by the peer\n";
+        return 13;
+    }
 
     // Reject malformed tags before they can select a native actor enum.
-    auto invalid = encode({Message::Hello, 1, 0, 0, 64000, {}}).value();
+    auto invalid = encode({Message::Hello, 1, 0, 0, 0, {}, 0, {}}).value();
+    invalid.bytes[4] = 9; // wrong protocol version
     if (decode(invalid.view()) || decode(invalid.view().first(12))) return 4;
+    MessageData wild{};
+    wild.kind = Message::State;
+    wild.guest = 7;
+    wild.host = 9;
+    wild.count = 1;
+    wild.samples[0] = second;
+    wild.samples[0].model = 3000; // unknown ped, must never reach the wire
+    if (encode(wild)) return 14;
+    wild.count = 2;
+    wild.samples[0] = second;
+    wild.samples[1] = second;
+    wild.samples[0].tick = 8;
+    wild.samples[1].tick = 7;
+    if (encode(wild)) {
+        std::cerr << "Out-of-order snapshots were encoded\n";
+        return 18;
+    }
+    MessageData ordered{};
+    ordered.kind = Message::State;
+    ordered.guest = 7;
+    ordered.host = 9;
+    ordered.count = 2;
+    ordered.samples[0] = second;
+    ordered.samples[0].tick = 7;
+    ordered.samples[1] = second;
+    ordered.samples[1].tick = 8;
+    auto reordered = encode(ordered);
+    if (!reordered) return 19;
+    reordered->bytes[32] = 8;
+    reordered->bytes[32 + StampedSampleBytes] = 7;
+    if (decode(reordered->view())) {
+        std::cerr << "Out-of-order packet was accepted\n";
+        return 20;
+    }
     guest.close();
     host.poll(t + 6000, first);
     if (host.connected() || host.remote()) return 5;
@@ -162,5 +171,5 @@ int main() {
     if (guest.timedOut() || guest.mode() != Mode::Guest) return 7;
     guest.poll(t + ConnectTimeoutMs, second);
     if (!guest.timedOut() || guest.mode() != Mode::Offline || guest.connected()) return 8;
-    std::cout << "Winsock loopback passed: two peers, appearance, pose, weapon, and join timeout\n";
+    std::cout << "Winsock loopback passed: cadence, burst drain, ordering, ped sync, playout, events\n";
 }

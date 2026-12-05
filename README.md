@@ -10,18 +10,36 @@ replacement for the original multiplayer code.
 
 Working:
 
-* UDP session over LAN, Radmin/VPN or direct IP (`Hello` / `Welcome` / `State`)
-* remote character replication: position, heading, gait, aim, weapon, frozen state
+* UDP session over LAN, Radmin/VPN or direct IP — protocol **v2** (`Hello` / `Welcome` /
+  `Spawn` / `State` / `Event`). Both players must run the same build.
+* **ped variation sync** — the peer's real model and variation travel on the wire, so any
+  ped the build can stream is replicated, not just the ten entries in the picker. An outfit
+  change is a variation write, not a respawn: the actor, blip and weapon survive it.
+* **task sync** — posture (crouch), drawn/holstered weapon and sprint state are replicated and
+  drive the matching engine tasks (`TASK_CROUCH`, `TASK_DRAW_HOLSTER_WEAPON`) on the replica,
+  with gait clamped while crouched.
+* **batched snapshots** — every datagram carries the previous two snapshots (~30 Hz), so a lost
+  packet leaves no hole in the interpolation window.
+* **playout clock** — the replica renders on the sender's own fixed-rate tick, about 100 ms behind,
+  instead of on "time since the last packet arrived". Arrival jitter was what the old teleport
+  threshold existed to hide; snapping is now reserved for real discontinuities.
+* **reliable events** — `ShotFired` / `Died` are resent every 120 ms until the peer acknowledges
+  them in its next snapshot (echo padded, at most 6 attempts, then dropped).
+* position, heading, gait, aim, weapon, frozen state, name tags, friend blips, HUD
 * character selection on both sides (John, Jack, Bonnie, Landon, Irish, Uncle, outfits)
-* name tags, friend blips, HUD
+* headless relay server with transfer stats:
+  `RDRCoopServer --host <ipv4>`, `--solo <ipv4>` (test partner), `--self-test`
+
+Replication defaults: 34 ms send interval (~29.4 Hz), 100 ms playout delay, 125 ms maximum
+extrapolation, and a 9 m hard-snap threshold.
 
 Rough:
 
-* the remote actor is driven by script natives (`MoveTo`, `Teleport`), so movement
-  will never match native replication smoothness; teleport correction is limited
-  to genuine discontinuities (9 m+) and logged
-* outfits the build cannot express are clamped instead of retried forever
-  (e.g. John Marston reads back model 172)
+* the remote actor is still driven by script natives (`MoveTo`, `Teleport`); animation phase and
+  foot placement never match, and movement has to be corrected once the error is real
+* **damage is not shared** — you cannot hurt the peer and the peer cannot hurt you. The replica
+  stays invulnerable; a death event is passed through so the HUD reports it
+* mounts, ragdolls, whistling for a horse and door/object interaction are not synchronised
 * missions/quests are not synchronised; both players share one world state
 
 Parked research: [`recon/RAGE_NET_SALVAGE.md`](recon/RAGE_NET_SALVAGE.md) maps the
@@ -33,8 +51,8 @@ library at all, so the transport provider is genuinely absent.
 ## Requirements
 
 * Red Dead Redemption 1 PC, build `1.0.42.49788435` (checked at load; other builds are refused)
-* ScriptHookRDR SDK — **not included**; set `RDR_SDK` to its root directory
-  containing `inc/` and `lib/ScriptHookRDR.lib`
+* [ScriptHookRDR](https://github.com/youneedsomemilk/RDR1-Example-Script) — **not included**
+  You need its `inc/` headers and `lib/ScriptHookRDR.lib` to build
 * MSVC 2022 (x64) and CMake 3.20+
 * MinHook (vendored upstream, not included): `git clone --depth 1 https://github.com/TsudaKageyu/minhook third_party/minhook`
 
@@ -47,15 +65,12 @@ cmake --build build --config Release
 
 Output: `build/Release/RDRCoop.asi`. Copy it to `<game>/plugins/`.
 
-GitHub Actions builds the plugin, server, and UDP test on pushes to `main`.
-Pushing a `v*` tag publishes a release under that tag; `workflow_dispatch` builds
-the selected ref and publishes a `build-<short-sha>` release. The release assets
-include `RDRCoop.asi` and `RDRCoopServer.exe`; `coop_udp_test.exe` is run as a CI
-gate. Configure repository variables `RDR_SDK_REPOSITORY` (`owner/repo`) and
-`RDR_SDK_REF` (full commit SHA); for a private SDK repository, also set the
-`RDR_SDK_TOKEN` secret. The checked-out SDK repository may contain the SDK files
-directly or the provided SDK zip archive. The networking send interval, playout
-delay, and maximum extrapolation are configured in `src/coop_live.hpp`.
+The Windows x64 build, UDP tests and GitHub Release are automated by
+`.github/workflows/build-release.yml` on pushes to `main` or `master`, version tags (`v*`), and
+manual dispatch. Configure repository variables `RDR_SDK_REPOSITORY` and `RDR_SDK_REF` (a full
+commit SHA) to the ScriptHookRDR SDK repository; private SDK repositories also need the
+`RDR_SDK_TOKEN` secret. Pushing a version tag publishes that tag; branch builds publish a
+`build-<short-sha>` release.
 
 The research probe is a separate project:
 
@@ -67,9 +82,14 @@ cmake --build probe/build --config Release
 ## Play
 
 1. Put `RDRCoop.asi` in `<game>/plugins/`, start the game, load a save.
-2. One player hosts (`Host-RDRCoop.bat` is a convenience wrapper for the relay server
-   if you use one; direct peer-to-peer only needs the IP).
-3. Both players open the HUD and set the other's IP.
+2. Start the relay on one machine, either interactively or headless:
+
+   ```bash
+   RDRCoopServer --solo 127.0.0.1         # one game, synthetic test partner
+   RDRCoopServer --self-test              # relay + solo loopback checks
+   ```
+
+3. Both players open the HUD and set the host's IP, then Join.
 
 Controls:
 

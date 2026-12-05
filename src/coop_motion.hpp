@@ -3,6 +3,8 @@
 #include <algorithm>
 
 namespace coop {
+inline constexpr u64 SenderTickIntervalMs = 34;
+
 struct RenderPose {
     Entity id, parent;
     u16 attachmentRevision, flags;
@@ -11,32 +13,25 @@ struct RenderPose {
     float aimYaw, aimPitch; // degrees
 };
 
-class RemoteClock {
-public:
-    void observe(u64 senderTimeMs, u64 receivedAtMs) {
-        const double measuredOffset = static_cast<double>(receivedAtMs) -
-                                      static_cast<double>(senderTimeMs);
-        if (!offset_) {
-            offset_ = measuredOffset;
-        } else {
-            const double correction = std::clamp((measuredOffset - *offset_) * 0.02, -1.0, 1.0);
-            *offset_ += correction;
-        }
-    }
-
-    double map(u64 senderTimeMs) const {
-        return static_cast<double>(senderTimeMs) + offset_.value_or(0.0);
-    }
-
-    void reset() { offset_.reset(); }
-
-private:
-    std::optional<double> offset_;
-};
-
 class MotionHistory {
 public:
     static constexpr double TeleportDistanceMeters = 9.0;
+    static constexpr double SenderTickMs = static_cast<double>(SenderTickIntervalMs);
+    static constexpr double MaximumExtrapolationMs = 125.0;
+
+    bool push(u32 tick, const Pose& pose) {
+        double expanded = static_cast<double>(tick);
+        if (wireLatest_) {
+            const auto delta = std::bit_cast<i32>(tick - *wireLatest_);
+            expanded = expandedTick_ + delta;
+        }
+        const bool accepted = push(expanded * SenderTickMs, pose);
+        if (accepted && (!wireLatest_ || newer(tick, *wireLatest_))) {
+            wireLatest_ = tick;
+            expandedTick_ = expanded;
+        }
+        return accepted;
+    }
 
     bool push(double timeMs, const Pose& pose) {
         if (!validPose(pose) || !std::isfinite(timeMs)) return false;
@@ -120,11 +115,21 @@ public:
         return rendered;
     }
 
+    std::optional<RenderPose> sample(u32 tick, float fraction, float stepSeconds) const {
+        if (!wireLatest_ || !std::isfinite(fraction) || fraction < 0.f || fraction >= 1.f ||
+            !std::isfinite(stepSeconds) || stepSeconds <= 0.f) return {};
+        const auto delta = std::bit_cast<i32>(tick - *wireLatest_);
+        const double timeMs = (expandedTick_ + delta + fraction) * stepSeconds * 1000.0;
+        return sample(timeMs, MaximumExtrapolationMs);
+    }
+
     void clear() {
         frames_ = {};
         next_ = count_ = 0;
         latestTime_.reset();
         id_ = 0;
+        wireLatest_.reset();
+        expandedTick_ = 0.0;
     }
 
     std::size_t size() const { return count_; }
@@ -163,6 +168,8 @@ private:
 
     std::array<std::optional<Frame>, 64> frames_{};
     std::optional<double> latestTime_;
+    std::optional<u32> wireLatest_;
+    double expandedTick_{};
     Entity id_{};
     std::size_t next_{}, count_{};
 };
