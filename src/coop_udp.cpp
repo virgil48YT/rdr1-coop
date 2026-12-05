@@ -4,6 +4,7 @@
 #include <ws2tcpip.h>
 #include <bcrypt.h>
 #include "coop_live.hpp"
+#include <cmath>
 
 namespace coop::live {
 namespace {
@@ -24,6 +25,13 @@ u64 randomNonce() {
                        BCRYPT_USE_SYSTEM_PREFERRED_RNG) < 0) return 0;
     return value;
 }
+
+// Two snapshots of buffer at 30 Hz. Deep enough to swallow a late packet,
+// shallow enough that input never feels behind.
+constexpr float PlayoutLagTicks = 2.f;
+constexpr float TicksPerMs = 30.f / 1000.f;
+
+bool acked(u32 id, u32 ack) { return id == ack || newer(ack, id); }
 }
 
 bool validSessionAddress(const char* address) {
@@ -39,8 +47,33 @@ struct UdpSession::State {
     int error{};
     u64 guest{}, host{}, lastPacket{}, nextHello{}, receiveTime{};
     std::optional<u64> joinStarted;
-    u32 serial{}, sequence{}, generation{};
+    u32 serial{}, generation{};
+
+    // Outgoing snapshots: three most recent, oldest first.
+    std::array<Sample, SnapshotsPerPacket> outgoing{};
+    u8 outgoingCount{};
+    u32 outTick{};
+
+    // Incoming batch and the newest sample.
+    std::array<Sample, SnapshotsPerPacket> batch{};
+    u8 batchCount{};
     std::optional<Sample> remote;
+    u32 latest{};
+    bool seen{};
+
+    // Playout anchor: anchorTick was the newest peer tick at anchorAt.
+    bool anchored{};
+    u64 anchorAt{};
+    u32 anchorTick{};
+
+    // Reliable events.
+    struct Pending { Event event; u64 nextAt; unsigned attempts; };
+    std::vector<Pending> outbox;
+    std::vector<Event> inbox;
+    u32 nextEventId{};
+    u32 lastEventId{};
+    u32 ackEvent{};
+    u32 peerAck{};
 
     void clearPeer() {
         peer = configured;
@@ -49,8 +82,19 @@ struct UdpSession::State {
         guest = mode == Mode::Guest ? randomNonce() : 0;
         host = 0;
         lastPacket = nextHello = receiveTime = 0;
-        serial = sequence = 0;
+        serial = outTick = 0;
+        outgoingCount = batchCount = 0;
+        outgoing = {};
+        batch = {};
         remote.reset();
+        latest = 0;
+        seen = false;
+        anchored = false;
+        anchorAt = 0;
+        anchorTick = 0;
+        outbox.clear();
+        inbox.clear();
+        nextEventId = lastEventId = ackEvent = peerAck = 0;
         ++generation;
     }
 
@@ -66,7 +110,27 @@ struct UdpSession::State {
         }
     }
 
-    void accept(const sockaddr_in& sender, const MessageData& data, u64 now, u16 local) {
+    float tickAt(u64 now) const {
+        return float(anchorTick) + float(now - anchorAt) * TicksPerMs - PlayoutLagTicks;
+    }
+
+    // Only re-anchor on real drift; anchoring on every packet would reintroduce
+    // arrival jitter as playback jitter.
+    void updateClock(u64 now) {
+        if (!anchored) {
+            anchored = true;
+            anchorAt = now;
+            anchorTick = latest;
+            return;
+        }
+        const float estimate = tickAt(now);
+        if (estimate > float(latest) + 1.f || estimate < float(latest) - 8.f) {
+            anchorAt = now;
+            anchorTick = latest;
+        }
+    }
+
+    void accept(const sockaddr_in& sender, const MessageData& data, u64 now) {
         if (!privateAddress(sender)) return;
         if (mode == Mode::Host && data.kind == Message::Hello) {
             if (guest && (!sameEndpoint(peer, sender) || guest != data.guest)) return;
@@ -77,7 +141,7 @@ struct UdpSession::State {
                 guest = data.guest;
                 lastPacket = now;
             }
-            send(peer, {Message::Welcome, guest, host, 0, local, {}});
+            send(peer, {Message::Welcome, guest, host, 0, 0, {}, 0, {}});
             return;
         }
         if (!sameEndpoint(peer, sender) || !guest || guest != data.guest) return;
@@ -85,7 +149,7 @@ struct UdpSession::State {
             if (host && host != data.host) return;
             host = data.host;
             lastPacket = now;
-            if (!connected) send(peer, {Message::Spawn, guest, host, 0, local, {}});
+            if (!connected) send(peer, {Message::Spawn, guest, host, 0, 0, {}, 0, {}});
             connected = true;
             return;
         }
@@ -97,13 +161,38 @@ struct UdpSession::State {
             }
             return;
         }
-        if (data.kind != Message::State || !data.sample) return;
-        const Entity expected = mode == Mode::Host ? 2 : 1;
-        if (data.sample->pose.id != expected || (remote && !newer(data.serial, serial))) return;
-        serial = data.serial;
-        remote = data.sample;
-        receiveTime = lastPacket = now;
-        connected = true;
+        if (data.kind == Message::State) {
+            if (!data.count) return;
+            const Entity expected = mode == Mode::Host ? 2 : 1;
+            if (data.samples[0].pose.id != expected) return;
+            const auto newest = data.samples[data.count - 1].tick;
+            if (seen && !newer(newest, latest)) {
+                receiveTime = lastPacket = now; // duplicate or reordered, keep the peer alive
+                return;
+            }
+            batch = data.samples;
+            batchCount = data.count;
+            latest = newest;
+            remote = data.samples[data.count - 1];
+            seen = true;
+            receiveTime = lastPacket = now;
+            connected = true;
+            peerAck = data.ackEvent;
+            for (auto it = outbox.begin(); it != outbox.end();)
+                it = acked(it->event.id, peerAck) ? outbox.erase(it) : it + 1;
+            updateClock(now);
+            return;
+        }
+        if (data.kind == Message::Event) {
+            if (acked(data.event.id, lastEventId)) {
+                if (newer(data.event.id, ackEvent)) ackEvent = data.event.id;
+                return;
+            }
+            lastEventId = data.event.id;
+            ackEvent = data.event.id;
+            inbox.push_back(data.event);
+            lastPacket = now;
+        }
     }
 };
 
@@ -178,9 +267,8 @@ void UdpSession::poll(u64 now, const std::optional<Sample>& local) {
     auto& s = *state_;
     if (s.mode == Mode::Offline) return;
     if (s.host && now - s.lastPacket > 5000) s.clearPeer();
-    const u16 character = local ? local->character : NoCharacter;
     for (unsigned budget = 32; budget; --budget) {
-        std::array<u8, 128> bytes{};
+        std::array<u8, 512> bytes{};
         sockaddr_in from{};
         int count = sizeof(from);
         const int length = recvfrom(s.socket, reinterpret_cast<char*>(bytes.data()),
@@ -194,7 +282,7 @@ void UdpSession::poll(u64 now, const std::optional<Sample>& local) {
         }
         if (from.sin_family == AF_INET) {
             if (auto packet = decode({bytes.data(), static_cast<std::size_t>(length)}))
-                s.accept(from, *packet, now, character);
+                s.accept(from, *packet, now);
         }
     }
     if (s.mode == Mode::Guest && !s.connected) {
@@ -207,15 +295,58 @@ void UdpSession::poll(u64 now, const std::optional<Sample>& local) {
     }
     if (s.mode == Mode::Guest && (!s.connected || !local) && now >= s.nextHello && s.guest) {
         s.nextHello = now + 250;
-        s.send(s.peer, {Message::Hello, s.guest, 0, 0, character, {}});
+        s.send(s.peer, {Message::Hello, s.guest, 0, 0, 0, {}, 0, {}});
     }
     if (s.connected && local) {
-        s.send(s.peer, {Message::State, s.guest, s.host, ++s.sequence, character, local});
+        Sample stamped = *local;
+        stamped.tick = ++s.outTick;
+        if (s.outgoingCount < SnapshotsPerPacket) ++s.outgoingCount;
+        for (u8 i = 0; i + 1 < SnapshotsPerPacket; ++i) s.outgoing[i] = s.outgoing[i + 1];
+        s.outgoing[SnapshotsPerPacket - 1] = stamped;
+        MessageData state{};
+        state.kind = Message::State;
+        state.guest = s.guest;
+        state.host = s.host;
+        state.serial = ++s.serial;
+        state.ackEvent = s.ackEvent;
+        state.count = s.outgoingCount;
+        for (u8 i = 0; i < s.outgoingCount; ++i)
+            state.samples[i] = s.outgoing[SnapshotsPerPacket - s.outgoingCount + i];
+        s.send(s.peer, state);
+        for (auto it = s.outbox.begin(); it != s.outbox.end();) {
+            if (now >= it->nextAt) {
+                if (it->attempts == 0) {
+                    it = s.outbox.erase(it);
+                    continue;
+                }
+                --it->attempts;
+                it->nextAt = now + ResendEventMs;
+                s.send(s.peer, {Message::Event, s.guest, s.host, 0, 0, {}, 0, it->event});
+            }
+            ++it;
+        }
     } else if (s.connected && s.mode == Mode::Host && now >= s.nextHello) {
         s.nextHello = now + 250;
-        s.send(s.peer, {Message::Spawn, s.guest, s.host, 0, character, {}});
+        s.send(s.peer, {Message::Spawn, s.guest, s.host, 0, 0, {}, 0, {}});
     }
 }
+
+bool UdpSession::queueEvent(EventKind kind, i16 first, i16 second) {
+    auto& s = *state_;
+    if (s.mode == Mode::Offline || !s.host) return false;
+    Event event{++s.nextEventId, kind, first, second};
+    s.outbox.push_back({event, 0, EventAttempts});
+    return true;
+}
+
+std::vector<Event> UdpSession::takeEvents() {
+    auto& s = *state_;
+    std::vector<Event> events;
+    events.swap(s.inbox);
+    return events;
+}
+
+unsigned UdpSession::pendingEvents() const { return static_cast<unsigned>(state_->outbox.size()); }
 
 Mode UdpSession::mode() const { return state_->mode; }
 bool UdpSession::connected() const { return state_->connected; }
@@ -225,5 +356,39 @@ u32 UdpSession::generation() const { return state_->generation; }
 u32 UdpSession::receivedSerial() const { return state_->serial; }
 u64 UdpSession::receivedAt() const { return state_->receiveTime; }
 const std::optional<Sample>& UdpSession::remote() const { return state_->remote; }
-} // namespace coop::live
+std::span<const Sample> UdpSession::batch() const {
+    return {state_->batch.data(), state_->batchCount};
+}
+u32 UdpSession::latestTick() const { return state_->latest; }
 
+// Playback position in peer ticks, clamped to the data actually received: the
+// interpolator extrapolates a fraction of a tick, never across a whole gap.
+float UdpSession::playout(u64 now) const {
+    const auto& s = *state_;
+    if (!s.anchored || !s.seen) return 0.f;
+    float tick = s.tickAt(now);
+    if (tick < 0.f) tick = 0.f;
+    if (s.latest) {
+        const float ceiling = float(s.latest) - 0.05f;
+        if (tick > ceiling) tick = ceiling;
+        if (tick + 30.f < float(s.latest)) tick = float(s.latest) - 30.f;
+    }
+    return tick;
+}
+
+u32 UdpSession::playoutTick(u64 now) const {
+    return static_cast<u32>(playout(now));
+}
+
+float UdpSession::playoutFraction(u64 now) const {
+    const float tick = playout(now);
+    return tick - std::floor(tick);
+}
+
+unsigned UdpSession::clockDriftTicks() const {
+    const auto& s = *state_;
+    if (!s.anchored || !s.seen) return 0;
+    const float delta = float(s.latest) - s.tickAt(s.receiveTime);
+    return delta <= 0.f ? 0u : static_cast<unsigned>(delta);
+}
+} // namespace coop::live

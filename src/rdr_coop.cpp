@@ -73,6 +73,9 @@ constexpr UINT64 IsGold = 0x6DBD1DDB, SetGold = 0xAE44869D;
 constexpr UINT64 AddBlip = 0xEFB9362F, BlipValid = 0xDCC10BA9, RemoveBlip = 0xD8C3C1CD;
 constexpr UINT64 BlipName = 0xDC249B12, Project = 0xBB3CDF72;
 constexpr UINT64 IsPaused = 0x57246C02, CutscenePlaying = 0xA61FA36B, IsMounted = 0xA3AB3708;
+constexpr UINT64 IsCrouching = 0xF6BF4242, IsWeaponDrawn = 0xAB5FB5AC, IsDead = 0x0D798FFE;
+constexpr UINT64 LeftMouse = 0x7D4535A1;
+constexpr UINT64 TaskCrouch = 0x616C803C, TaskDrawWeapon = 0xDB5F6B35;
 }
 
 bool valid(Actor actor) { return actor && native<BOOL>(N::ActorValid, actor); }
@@ -184,7 +187,7 @@ public:
         clearActor();
         if (layout_ && native<BOOL>(N::ObjectValid, layout_)) native<void>(N::DestroyLayout, layout_);
         layout_ = 0;
-        pending_ = NoCharacter;
+        pendingModel_ = -1;
         retry_ = requestAt_ = 0;
     }
 
@@ -200,7 +203,7 @@ public:
                 valid(actor_) ? 1 : 0, local);
             removeBlip();
             actor_ = 0;
-            current_ = NoCharacter;
+            model_ = variation_ = pendingModel_ = -1;
             respawnAt_ = now + 600;
         }
         const float heading = 2.f * std::atan2(pose.rotation[1], pose.rotation[3]) / Rad;
@@ -208,16 +211,22 @@ public:
         // Without this the spawn path re-runs on the next frame and every
         // attempt leaks a handle before the previous one is destroyed.
         if (!actor_ && now < respawnAt_) return;
-        if (!actor_ || current_ != state.character) {
+        if (!actor_ || model_ != state.model) {
             if (solo) dst = patrolGround(dst, localPos.y);
-            if (!load(now, state.character, dst, heading, local, tag, path)) return;
+            if (!load(now, state.model, state.variation, dst, heading, local, tag, path)) return;
+        } else if (variation_ != state.variation) {
+            // An outfit change is a variation write, not a respawn: the actor,
+            // its blip, its weapon and its task state all survive it.
+            native<void>(N::SetVariation, actor_, int(state.variation));
+            variation_ = static_cast<i16>(outfit(actor_, state.model));
         }
         if (now >= nextDiag_) {
             nextDiag_ = now + 5000;
             const auto here = position(actor_);
-            log(path, "replica handle %d current %u valid %d model %d outfit %d distance %.1f",
-                actor_, static_cast<unsigned>(current_), valid(actor_) ? 1 : 0,
+            log(path, "replica handle %d ped %d/%d valid %d model %d outfit %d crouch %d drawn %d distance %.1f",
+                actor_, model_, variation_, valid(actor_) ? 1 : 0,
                 native<int>(N::ActorEnum, actor_), native<int>(N::ActorVariation, actor_),
+                crouched_ ? 1 : 0, drawn_ ? 1 : 0,
                 finite(here) ? std::sqrt(distanceSquared(here, localPos)) : -1.f);
         }
         const auto actual = position(actor_);
@@ -243,6 +252,7 @@ public:
         const auto& velocity = state.pose.velocityCms;
         const float vx = velocity[0] * 0.01f, vz = velocity[2] * 0.01f;
         const float speed = std::hypot(vx, vz);
+        const bool crouch = (state.activity & Crouched) != 0;
         const bool moves = speed > 0.30f && !frozen && !aims;
         // Teleport is a discontinuity primitive, not a correction primitive.
         // Correcting at 0.52 m (moving) / 0.035 m (idle) snapped on almost
@@ -266,7 +276,7 @@ public:
             native<void>(N::ClearTask, actor_);
         if (moves && (!moving_ || now >= nextMove_)) {
             NativeVector destination({dst.x + vx * 0.26f, dst.y, dst.z + vz * 0.26f});
-            const int gait = speed > 3.8f ? 3 : speed > 1.65f ? 2 : 1;
+            const int gait = crouch ? 1 : speed > 3.8f ? 3 : speed > 1.65f ? 2 : 1;
             native<void>(N::MoveTo, actor_, destination.data(), gait);
             nextMove_ = now + 140;
         } else if (!snapped && !moves && !aims && now >= nextMove_ &&
@@ -288,6 +298,20 @@ public:
             native<void>(N::SetFrozen, actor_, BOOL(frozen));
 
         updateWeapon(now, state.weapon, (state.pose.flags & GoldWeapon) != 0);
+        // Task sync: the peer's posture and draw state drive the same engine
+        // tasks the game would use for them, instead of being approximated by
+        // a gait number alone.
+        if (crouch != crouched_ && now >= nextPosture_) {
+            nextPosture_ = now + 700;
+            native<void>(N::TaskCrouch, actor_, BOOL(crouch));
+            crouched_ = crouch;
+        }
+        const bool drawn = (state.activity & Drawn) != 0 && weapon_ >= 0;
+        if (drawn != drawn_ && now >= nextDraw_) {
+            nextDraw_ = now + 500;
+            native<void>(N::TaskDrawWeapon, actor_, BOOL(drawn));
+            drawn_ = drawn;
+        }
         const bool aiming = (pose.flags & Aiming) && weapon_ >= 0;
         if (aiming && now >= nextAim_) {
             nextAim_ = now + 83;
@@ -312,30 +336,30 @@ private:
         if (valid(actor_) && !native<BOOL>(N::IsPlayer, actor_))
             native<void>(N::DestroyActor, actor_);
         actor_ = 0;
-        current_ = NoCharacter;
+        model_ = variation_ = pendingModel_ = -1;
         weapon_ = NoWeapon;
-        aiming_ = gold_ = moving_ = false;
-        nextAim_ = nextEquip_ = nextMove_ = 0;
+        aiming_ = gold_ = moving_ = crouched_ = drawn_ = false;
+        nextAim_ = nextEquip_ = nextMove_ = nextPosture_ = nextDraw_ = 0;
         lastHeading_ = NAN;
     }
 
-    bool load(u64 now, u16 index, Vector3 dst, float heading, Actor local, const char* tag,
-              const std::filesystem::path& path) {
-        const auto& choice = Characters[index];
-        if (index != pending_) {
-            pending_ = index;
+    bool load(u64 now, i16 model, i16 variation, Vector3 dst, float heading, Actor local,
+              const char* tag, const std::filesystem::path& path) {
+        const char* label = characterLabel(model, variation);
+        if (model != pendingModel_) {
+            pendingModel_ = model;
             requestAt_ = now;
             retry_ = 0;
-            native<void>(N::RequestActor, choice.model, TRUE, FALSE);
-            log(path, "Requested remote %s (%d / %d)", choice.name, choice.model, choice.outfit);
+            native<void>(N::RequestActor, int(model), TRUE, FALSE);
+            log(path, "Requested remote ped %s (%d / %d)", label, model, variation);
         }
         if (now < retry_) return false;
-        if (!native<BOOL>(N::ActorLoaded, choice.model, 0)) {
+        if (!native<BOOL>(N::ActorLoaded, int(model), 0)) {
             if (now - requestAt_ >= StreamTimeout) {
-                log(path, "Remote model streaming timeout for %s", choice.name);
+                log(path, "Remote model streaming timeout for %s", label);
                 requestAt_ = now;
                 retry_ = now + 1000;
-                native<void>(N::RequestActor, choice.model, TRUE, FALSE);
+                native<void>(N::RequestActor, int(model), TRUE, FALSE);
             }
             return false;
         }
@@ -349,29 +373,30 @@ private:
             }
         }
         const char* name = actor_ && alternate_ ? "RDRCoopRemoteA" : "RDRCoopRemoteB";
-        const auto spawned = native<Actor>(N::CreateActor, layout_, name, choice.model,
+        const auto spawned = native<Actor>(N::CreateActor, layout_, name, int(model),
                                            Vector2{dst.x, dst.y}, dst.z, Vector2{0, heading}, 0.f);
         if (!valid(spawned) || spawned == local || native<BOOL>(N::IsPlayer, spawned)) {
             retry_ = now + 1000;
-            log(path, "Remote spawn rejected for %s. Handle %d", choice.name, spawned);
+            log(path, "Remote spawn rejected for %s. Handle %d", label, spawned);
             return false;
         }
         // Variation is best effort. Destroying the actor and retrying because
         // the outfit did not read back exactly turned into an endless
         // spawn/destroy loop for outfits this build cannot express (John
         // Marston reads back model 172). Keep the actor and report once.
-        if (outfit(spawned, choice.model) != choice.outfit)
-            native<void>(N::SetVariation, spawned, choice.outfit);
+        if (outfit(spawned, int(model)) != variation)
+            native<void>(N::SetVariation, spawned, int(variation));
         const int actualModel = native<int>(N::ActorEnum, spawned);
-        const int actualOutfit = outfit(spawned, choice.model);
-        if ((actualModel != choice.model || actualOutfit != choice.outfit) && reported_ != index) {
-            reported_ = index;
+        const int actualOutfit = outfit(spawned, int(model));
+        if ((actualModel != model || actualOutfit != variation) && reported_ != model) {
+            reported_ = model;
             log(path, "Remote %s clamped to model %d outfit %d (asked %d / %d); keeping actor",
-                choice.name, actualModel, actualOutfit, choice.model, choice.outfit);
+                label, actualModel, actualOutfit, model, variation);
         }
         clearActor();
         actor_ = spawned;
-        current_ = index;
+        model_ = static_cast<i16>(actualModel);
+        variation_ = static_cast<i16>(actualOutfit);
         alternate_ = !alternate_;
         native<void>(N::Invulnerable, actor_, TRUE);
         native<void>(N::AllowBump, actor_, FALSE);
@@ -381,8 +406,8 @@ private:
         if (blip_ && native<BOOL>(N::BlipValid, blip_)) native<void>(N::BlipName, blip_, tag);
         respawnAt_ = 0;
         nextDiag_ = now + 5000;
-        log(path, "Spawned %s (%d / %d) as handle %d, blip %d", choice.name,
-            choice.model, choice.outfit, actor_, blip_);
+        log(path, "Spawned %s (%d / %d) as handle %d, blip %d", label,
+            model, variation, actor_, blip_);
         return true;
     }
 
@@ -412,16 +437,16 @@ private:
     Actor actor_{};
     Blip blip_{};
     Layout layout_{};
-    u16 current_{NoCharacter}, pending_{NoCharacter};
-    u16 reported_{NoCharacter};  // last character whose clamped variation was logged
+    i16 model_{-1}, variation_{-1}, pendingModel_{-1};
+    i16 reported_{-1};  // last ped whose clamped variation was logged
     i16 weapon_{NoWeapon};
-    bool alternate_{}, aiming_{}, gold_{}, moving_{};
+    bool alternate_{}, aiming_{}, gold_{}, moving_{}, crouched_{}, drawn_{};
     float lastHeading_{NAN};
-    u64 requestAt_{}, retry_{}, nextAim_{}, nextEquip_{}, nextMove_{};
+    u64 requestAt_{}, retry_{}, nextAim_{}, nextEquip_{}, nextMove_{}, nextPosture_{}, nextDraw_{};
     u64 respawnAt_{}, nextDiag_{}, nextSnapLog_{};
 };
-std::optional<Sample> capture(Actor actor, Mode mode, u16 chosen) {
-    if (!actor || chosen == NoCharacter) return {};
+std::optional<Sample> capture(Actor actor, Mode mode) {
+    if (!actor) return {};
     Sample sample{};
     const auto p = position(actor);
     if (!finite(p) || !quantizePosition({p.x, p.y, p.z}, sample.pose.cell, sample.pose.positionCm))
@@ -433,7 +458,13 @@ std::optional<Sample> capture(Actor actor, Mode mode, u16 chosen) {
     if (!q) return {};
     sample.pose.rotation = *q;
     sample.pose.id = mode == Mode::Host ? 1 : 2;
-    sample.character = chosen;
+    // Ped variation sync: the exact model and variation the peer is playing is
+    // on the wire, so the replica is not limited to the picker's short list.
+    sample.model = static_cast<i16>(native<int>(N::ActorEnum, actor));
+    if (!knownModel(sample.model)) return {};
+    sample.variation = static_cast<i16>(std::clamp(outfit(actor, sample.model), 0, 63));
+    if (native<BOOL>(N::IsCrouching, actor)) sample.activity |= Crouched;
+    if (native<BOOL>(N::IsWeaponDrawn, actor)) sample.activity |= Drawn;
 
     const auto velocity = readVector(N::Velocity, actor);
     if (finite(velocity)) {
@@ -441,6 +472,8 @@ std::optional<Sample> capture(Actor actor, Mode mode, u16 chosen) {
             std::lround(std::clamp(v * 100.f, -32767.f, 32767.f))); };
         sample.pose.velocityCms = {cmPerSecond(velocity.x), cmPerSecond(velocity.y),
                                    cmPerSecond(velocity.z)};
+        const auto planar = std::hypot(velocity.x, velocity.z);
+        if (planar > 3.8f) sample.activity |= Sprinting;
     }
     const auto weapon = native<int>(N::WeaponInHand, actor);
     if (weapon >= 0 && weapon <= 37 && knownWeapon(static_cast<i16>(weapon))) {
@@ -511,6 +544,19 @@ public:
             requested_ = NoCharacter;
             if (replica_.actor()) replica_.reset();
         }
+        if (local) {
+            const bool dead = native<BOOL>(N::IsDead, local) != FALSE;
+            if (dead && !localDead_) network_.queueEvent(EventKind::Died, 0, 0);
+            localDead_ = dead;
+            if (network_.connected() && now >= nextShotEvent_ && weaponDrawn(local) &&
+                native<BOOL>(N::LeftMouse)) {
+                const auto weapon = native<int>(N::WeaponInHand, local);
+                if (knownWeapon(static_cast<i16>(weapon))) {
+                    nextShotEvent_ = now + 120;
+                    network_.queueEvent(EventKind::ShotFired, static_cast<i16>(weapon), 0);
+                }
+            }
+        }
         if (local != lastLocal_ || active_ != previous) {
             lastLocal_ = local;
             if (local) {
@@ -526,8 +572,9 @@ public:
             nextTick_ += TickInterval;
             if (nextTick_ <= time) nextTick_ = time + TickInterval;
             network_.poll(now, local && !cutscene && network_.mode() != Mode::Offline
-                ? capture(local, network_.mode(), active_) : std::nullopt);
+                ? capture(local, network_.mode()) : std::nullopt);
             ingest();
+            for (const auto& event : network_.takeEvents()) handleEvent(event, now);
         }
         if (canPlay) render(local, now);
         if (hud_) overlay(local, now);
@@ -670,6 +717,28 @@ private:
         }
     }
 
+    bool weaponDrawn(Actor actor) const {
+        return native<BOOL>(N::IsWeaponDrawn, actor) != FALSE ||
+               native<int>(N::WeaponInHand, actor) >= 0;
+    }
+
+    void handleEvent(const Event& event, u64 now) {
+        switch (event.kind) {
+            case EventKind::ShotFired:
+                shotFlash_ = now + 1200;
+                if (now >= nextShotLog_) {
+                    nextShotLog_ = now + 1000;
+                    log(log_, "Peer fired weapon %d", int(event.first));
+                }
+                break;
+            case EventKind::Died:
+                log(log_, "Peer died");
+                feedback_ = "Player 2 is down.";
+                break;
+            default: break;
+        }
+    }
+
     void ingest() {
         if (generation_ != network_.generation()) {
             replica_.reset();
@@ -684,14 +753,17 @@ private:
             lastConnected_ = network_.connected();
             log(log_, lastConnected_ ? "Peer connected" : "Peer disconnected or timed out");
         }
-        const auto& state = network_.remote();
-        const auto tick = network_.receivedSerial();
-        if (state && (!serial_ || newer(tick, *serial_))) {
-            if (!serial_ || remoteCharacter_ != state->character) {
+        const auto state = network_.remote();
+        if (state) {
+            if (remoteModel_ != state->model) {
                 history_ = {};
-                remoteCharacter_ = state->character;
+                remoteModel_ = state->model;
             }
-            if (history_.push(tick, state->pose)) serial_ = tick;
+            remoteVariation_ = state->variation;
+            // Every datagram carries the previous two snapshots as well, so a
+            // lost packet never leaves a hole in the interpolation window.
+            for (const auto& sample : network_.batch()) history_.push(sample.tick, sample.pose);
+            serial_ = network_.latestTick();
         }
     }
 
@@ -701,9 +773,11 @@ private:
             if (replica_.actor()) replica_.reset();
             return;
         }
-        const auto elapsed = (now - network_.receivedAt()) * 0.03f;
-        const auto whole = static_cast<u32>(elapsed);
-        const auto pose = history_.sample(*serial_ - 2 + whole, elapsed - whole, 1.f / 30.f);
+        // Render on the peer's own tick, two snapshots behind, instead of on
+        // "time since the last packet arrived" - arrival jitter was what the
+        // old 3 m snap threshold existed to hide.
+        const auto pose = history_.sample(network_.playoutTick(now),
+                                          network_.playoutFraction(now), 1.f / 30.f);
         if (!pose) return;
         const auto tag = state->pose.flags & TestPartner ? "Test partner" : "Player 2";
         replica_.update(now, *pose, *state, local, position(local), tag, log_);
@@ -736,11 +810,14 @@ private:
 
         if (requested_ != NoCharacter) {
             sprintf_s(detail, "Loading %s", characterName(requested_));
+        } else if (now < shotFlash_) {
+            sprintf_s(detail, "Player 2 fired");
         } else if (!feedback_.empty()) {
             sprintf_s(detail, "%s", feedback_.c_str());
         } else if (hasPeer) {
             const bool bot = network_.remote()->pose.flags & TestPartner;
-            sprintf_s(detail, "%s: %s", bot ? "Test partner" : "Player 2", characterName(remoteCharacter_));
+            sprintf_s(detail, "%s: %s", bot ? "Test partner" : "Player 2",
+                      characterLabel(remoteModel_, remoteVariation_));
         } else if (!local) {
             sprintf_s(detail, "Waiting for your Story Mode character.");
         } else if (network_.timedOut()) {
@@ -764,7 +841,10 @@ private:
     Clock::time_point nextTick_{Clock::now()};
     u64 requestedAt_{};
     u32 generation_{};
-    u16 active_{NoCharacter}, requested_{NoCharacter}, remoteCharacter_{NoCharacter};
+    u16 active_{NoCharacter}, requested_{NoCharacter};
+    i16 remoteModel_{-1}, remoteVariation_{-1};
+    u64 nextShotEvent_{}, shotFlash_{}, nextShotLog_{};
+    bool localDead_{};
     std::size_t row_{};
     bool hud_{true}, replaceAddress_{true}, switched_{}, lastConnected_{};
 };

@@ -10,18 +10,33 @@ replacement for the original multiplayer code.
 
 Working:
 
-* UDP session over LAN, Radmin/VPN or direct IP (`Hello` / `Welcome` / `State`)
-* remote character replication: position, heading, gait, aim, weapon, frozen state
+* UDP session over LAN, Radmin/VPN or direct IP — protocol **v2** (`Hello` / `Welcome` /
+  `Spawn` / `State` / `Event`). Both players must run the same build.
+* **ped variation sync** — the peer's real model and variation travel on the wire, so any
+  ped the build can stream is replicated, not just the ten entries in the picker. An outfit
+  change is a variation write, not a respawn: the actor, blip and weapon survive it.
+* **task sync** — posture (crouch), drawn/holstered weapon and sprint state are replicated and
+  drive the matching engine tasks (`TASK_CROUCH`, `TASK_DRAW_HOLSTER_WEAPON`) on the replica,
+  with gait clamped while crouched.
+* **batched snapshots** — every datagram carries the previous two snapshots (30 Hz), so a lost
+  packet leaves no hole in the interpolation window.
+* **playout clock** — the replica renders on the sender's own tick, two snapshots behind, instead
+  of on "time since the last packet arrived". Arrival jitter was what the old 3 m teleport
+  threshold existed to hide; the threshold is now only a reconnect guard.
+* **reliable events** — `ShotFired` / `Died` are resent every 120 ms until the peer acknowledges
+  them in its next snapshot (echo padded, at most 6 attempts, then dropped).
+* position, heading, gait, aim, weapon, frozen state, name tags, friend blips, HUD
 * character selection on both sides (John, Jack, Bonnie, Landon, Irish, Uncle, outfits)
-* name tags, friend blips, HUD
+* headless relay server with transfer stats:
+  `RDRCoopServer --host <ipv4>`, `--solo <ipv4>` (test partner), `--self-test`
 
 Rough:
 
-* the remote actor is driven by script natives (`MoveTo`, `Teleport`), so movement
-  will never match native replication smoothness; teleport correction is limited
-  to genuine discontinuities (3 m+) and logged
-* outfits the build cannot express are clamped instead of retried forever
-  (e.g. John Marston reads back model 172)
+* the remote actor is still driven by script natives (`MoveTo`, `Teleport`); animation phase and
+  foot placement never match, and movement has to be corrected once the error is real
+* **damage is not shared** — you cannot hurt the peer and the peer cannot hurt you. The replica
+  stays invulnerable; a death event is passed through so the HUD reports it
+* mounts, ragdolls, whistling for a horse and door/object interaction are not synchronised
 * missions/quests are not synchronised; both players share one world state
 
 Parked research: [`recon/RAGE_NET_SALVAGE.md`](recon/RAGE_NET_SALVAGE.md) maps the
@@ -57,9 +72,15 @@ cmake --build probe/build --config Release
 ## Play
 
 1. Put `RDRCoop.asi` in `<game>/plugins/`, start the game, load a save.
-2. One player hosts (`Host-RDRCoop.bat` is a convenience wrapper for the relay server
-   if you use one; direct peer-to-peer only needs the IP).
-3. Both players open the HUD and set the other's IP.
+2. Start the relay on one machine, either interactively or headless:
+
+   ```bash
+   RDRCoopServer --host 192.168.1.20      # wait for two players, print stats
+   RDRCoopServer --solo 127.0.0.1         # one game, synthetic test partner
+   RDRCoopServer --self-test              # relay + solo loopback checks
+   ```
+
+3. Both players open the HUD and set the host's IP, then Join.
 
 Controls:
 

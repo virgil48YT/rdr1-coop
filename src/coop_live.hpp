@@ -1,13 +1,24 @@
 #pragma once
 #include "coop_motion.hpp"
+#include <array>
+#include <optional>
+#include <span>
+#include <vector>
 
 namespace coop::live {
 inline constexpr u16 Port = 27015;
 inline constexpr u64 ConnectTimeoutMs = 8000;
 inline constexpr u32 TargetBuild = 49788435;
 inline constexpr u32 Magic = 0x31434452;
-inline constexpr u16 Version = 1;
-enum class Message : u8 { Hello = 1, Welcome, Spawn, State };
+// v2: sends the sender's tick with every snapshot, batches three snapshots per
+// datagram so a single loss is invisible, carries the ped model/variation
+// instead of a fixed-list index, adds the activity word (posture, drawn
+// weapon) and a reliable event channel acknowledged by the peer's snapshot.
+inline constexpr u16 Version = 2;
+inline constexpr u8 SnapshotsPerPacket = 3;
+inline constexpr u64 ResendEventMs = 120;
+inline constexpr unsigned EventAttempts = 6;
+enum class Message : u8 { Hello = 1, Welcome, Spawn, State, Event };
 enum class Mode { Offline, Host, Guest };
 struct Character {
     const char* name;
@@ -29,48 +40,98 @@ inline constexpr u16 NoCharacter = 0xffff;
 inline constexpr i16 NoWeapon = -1;
 inline constexpr u16 Aiming = 1, GoldWeapon = 2, Frozen = 4, TestPartner = 8;
 inline constexpr u16 LivePoseFlags = Aiming | GoldWeapon | Frozen | TestPartner;
+// Activity bits travel beside the pose so the replica can be driven by the same
+// task the peer is in instead of guessing from velocity.
+inline constexpr u16 Crouched = 1, Drawn = 2, Sprinting = 4, Mounted = 8;
+inline constexpr u16 LiveActivity = Crouched | Drawn | Sprinting | Mounted;
+
+enum class EventKind : u8 { ShotFired = 1, Died = 2, Reloaded = 3, Whistled = 4 };
+struct Event {
+    u32 id{};
+    EventKind kind{};
+    i16 first{NoWeapon}, second{};
+    bool operator==(const Event&) const = default;
+};
 
 struct Sample {
     Pose pose{};
-    u16 character{NoCharacter};
+    u32 tick{};
+    i16 model{0};
+    i16 variation{0};
+    u16 activity{0};
     i16 weapon{NoWeapon};
 };
 struct MessageData {
     Message kind{};
     u64 guest{}, host{};
     u32 serial{};
-    u16 character{NoCharacter};
-    std::optional<Sample> sample;
+    u32 ackEvent{};
+    std::array<Sample, SnapshotsPerPacket> samples{};
+    u8 count{};
+    Event event{};
 };
 
 inline bool knownWeapon(i16 value) {
     return value >= NoWeapon && value <= 37 && !(value >= 26 && value <= 28);
 }
+inline bool knownModel(i16 value) { return value >= 0 && value < 2048; }
+inline bool knownVariation(i16 value) { return value >= 0 && value <= 63; }
+inline u16 characterIndex(i16 model, i16 variation) {
+    for (u16 i = 0; i < Characters.size(); ++i)
+        if (Characters[i].model == model && Characters[i].outfit == variation) return i;
+    return NoCharacter;
+}
+inline const char* characterLabel(i16 model, i16 variation) {
+    const auto index = characterIndex(model, variation);
+    return index != NoCharacter ? Characters[index].name : "Player 2";
+}
+
+inline constexpr std::size_t StampedSampleBytes = 4 + 2 + 2 + 2 + 2 + PoseBytes; // tick + header + pose
 inline std::optional<Datagram> encode(const MessageData& data) {
     Writer writer;
     writer.put(Magic, 4); writer.put(Version, 2); writer.put(TargetBuild, 4);
     writer.put(static_cast<u8>(data.kind), 1);
     writer.put(data.guest, 8); writer.put(data.host, 8);
-    writer.put(data.serial, 4); writer.put(data.character, 2);
+    writer.put(data.serial, 4);
     if (data.kind == Message::State) {
-        if (!data.sample || data.character >= Characters.size() || !knownWeapon(data.sample->weapon) ||
-            data.sample->pose.parent || (data.sample->pose.flags & ~LivePoseFlags)) return {};
-        const auto snapshot = encodeSnapshot(0, data.serial, {&data.sample->pose, 1});
-        if (!snapshot) return {};
-        writer.put(static_cast<u16>(data.sample->weapon), 2);
-        for (auto byte : snapshot->view().subspan(HeaderBytes + 1)) writer.put(byte, 1);
+        if (!data.count || data.count > SnapshotsPerPacket) return {};
+        writer.put(data.count, 1);
+        for (u8 i = 0; i < data.count; ++i) {
+            const auto& sample = data.samples[i];
+            if (!knownModel(sample.model) || !knownVariation(sample.variation) ||
+                (sample.activity & ~LiveActivity) || !knownWeapon(sample.weapon) ||
+                sample.pose.parent || (sample.pose.flags & ~LivePoseFlags)) return {};
+            const auto snapshot = encodeSnapshot(0, sample.pose.id, {&sample.pose, 1});
+            if (!snapshot) return {};
+            writer.put(sample.tick, 4);
+            writer.put(static_cast<u16>(sample.model), 2);
+            writer.put(static_cast<u16>(sample.variation), 2);
+            writer.put(sample.activity, 2);
+            writer.put(static_cast<u16>(sample.weapon), 2);
+            for (auto byte : snapshot->view().subspan(HeaderBytes + 1)) writer.put(byte, 1);
+        }
+        writer.put(data.ackEvent, 4);
+    } else if (data.kind == Message::Event) {
+        if (!data.event.id || data.event.kind < EventKind::ShotFired ||
+            data.event.kind > EventKind::Whistled) return {};
+        writer.put(data.event.id, 4);
+        writer.put(static_cast<u8>(data.event.kind), 1);
+        writer.put(static_cast<u16>(data.event.first), 2);
+        writer.put(static_cast<u16>(data.event.second), 2);
     }
     return writer.packet;
 }
+
 inline std::optional<MessageData> decode(std::span<const u8> bytes) {
-    if (bytes.size() < 33 || bytes.size() > 33 + 2 + PoseBytes) return {};
+    constexpr std::size_t Header = 31;
+    if (bytes.size() < Header) return {};
     Reader reader{bytes};
     if (reader.get(4) != Magic || reader.get(2) != Version || reader.get(4) != TargetBuild) return {};
     MessageData data{};
     data.kind = static_cast<Message>(reader.get(1));
     data.guest = reader.get(8); data.host = reader.get(8);
-    data.serial = reader.scalar<u32>(); data.character = reader.scalar<u16>();
-    if (!data.guest || (data.character != NoCharacter && data.character >= Characters.size())) return {};
+    data.serial = reader.scalar<u32>();
+    if (!data.guest) return {};
     switch (data.kind) {
         case Message::Hello:
             if (data.host || data.serial || !reader.bytes.empty()) return {};
@@ -80,20 +141,44 @@ inline std::optional<MessageData> decode(std::span<const u8> bytes) {
             if (!data.host || data.serial || !reader.bytes.empty()) return {};
             break;
         case Message::State: {
-            if (!data.host || data.character >= Characters.size() || reader.bytes.size() != PoseBytes + 2)
+            if (!data.host) return {};
+            if (reader.bytes.empty()) return {};
+            const auto count = reader.scalar<u8>();
+            if (!count || count > SnapshotsPerPacket ||
+                reader.bytes.size() != std::size_t(count) * StampedSampleBytes + 4) return {};
+            for (u8 i = 0; i < count; ++i) {
+                Sample sample{};
+                sample.tick = reader.scalar<u32>();
+                sample.model = static_cast<i16>(reader.get(2));
+                sample.variation = static_cast<i16>(reader.get(2));
+                sample.activity = reader.scalar<u16>();
+                sample.weapon = static_cast<i16>(reader.get(2));
+                if (!knownModel(sample.model) || !knownVariation(sample.variation) ||
+                    (sample.activity & ~LiveActivity) || !knownWeapon(sample.weapon)) return {};
+                std::array<u8, 1 + PoseBytes> payload{};
+                payload[0] = 1;
+                for (std::size_t b = 0; b < PoseBytes; ++b) payload[b + 1] = reader.bytes[b];
+                reader.bytes = reader.bytes.subspan(PoseBytes);
+                if (!decodeSnapshot(Reader{payload}, {&sample.pose, 1}) || sample.pose.parent ||
+                    sample.pose.attachmentRevision || (sample.pose.flags & ~LivePoseFlags)) return {};
+                if (i && sample.pose.id != data.samples[0].pose.id) return {};
+                if (i && sample.tick - data.samples[i - 1].tick >= 0x80000000u) return {};
+                data.samples[i] = sample;
+            }
+            data.ackEvent = reader.scalar<u32>();
+            data.count = count;
+            break;
+        }
+        case Message::Event: {
+            if (!data.host || reader.bytes.size() != 9) return {};
+            data.event.id = reader.scalar<u32>();
+            const auto kind = reader.scalar<u8>();
+            if (!data.event.id || kind < u8(EventKind::ShotFired) || kind > u8(EventKind::Whistled))
                 return {};
-            const auto weapon = reader.scalar<i16>();
-            if (!knownWeapon(weapon)) return {};
-            // Reuse the reference's snapshot validation and canonical pose layout.
-            std::array<u8, 1 + PoseBytes> payload{};
-            payload[0] = 1;
-            for (std::size_t i = 0; i < PoseBytes; ++i) payload[i + 1] = reader.bytes[i];
-            Sample sample{};
-            if (!decodeSnapshot(Reader{payload}, {&sample.pose, 1}) || sample.pose.parent ||
-                sample.pose.attachmentRevision || (sample.pose.flags & ~LivePoseFlags)) return {};
-            sample.character = data.character;
-            sample.weapon = weapon;
-            data.sample = sample;
+            data.event.kind = static_cast<EventKind>(kind);
+            data.event.first = static_cast<i16>(reader.get(2));
+            data.event.second = static_cast<i16>(reader.get(2));
+            if (data.event.kind == EventKind::ShotFired && !knownWeapon(data.event.first)) return {};
             break;
         }
         default: return {};
@@ -109,6 +194,8 @@ public:
     UdpSession& operator=(const UdpSession&) = delete;
     bool open(Mode mode, const char* ipv4, u16 port = Port);
     void close();
+    // Sends the local sample every tick; extra snapshots before `local` are
+    // the older ones already sent, which the transport keeps as redundancy.
     void poll(u64 milliseconds, const std::optional<Sample>& local);
     Mode mode() const;
     bool connected() const;
@@ -118,10 +205,22 @@ public:
     u32 receivedSerial() const;
     u64 receivedAt() const;
     const std::optional<Sample>& remote() const;
+    // Every snapshot from the most recent datagram, oldest first.
+    std::span<const Sample> batch() const;
+    // Playout clock: which peer tick to render now and how far into it, two
+    // snapshots behind real time so a late packet never becomes a teleport.
+    u32 playoutTick(u64 now) const;
+    float playoutFraction(u64 now) const;
+    u32 latestTick() const;
+    unsigned clockDriftTicks() const;
+    // Reliable one-shot events. Queue on the sender, drain on the receiver.
+    bool queueEvent(EventKind kind, i16 first = 0, i16 second = 0);
+    std::vector<Event> takeEvents();
+    unsigned pendingEvents() const;
 private:
     struct State;
+    float playout(u64 now) const;
     State* state_;
 };
 bool validSessionAddress(const char* address);
 } // namespace coop::live
-

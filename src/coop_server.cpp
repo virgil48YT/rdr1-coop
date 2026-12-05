@@ -15,16 +15,20 @@ using namespace coop::live;
 struct Peer {
     sockaddr_in address{};
     u64 guest{}, challenge{}, lastSeen{}, poseAt{};
-    u32 inbound{}, outbound{};
+    u32 inbound{}, outbound{}, lastEvent{};
+    u64 received{};
     bool confirmed{};
-    std::optional<Sample> pose;
+    std::array<Sample, SnapshotsPerPacket> batch{};
+    u8 count{};
+    Sample latest{};
+    bool fresh{};
 };
 
 struct TestPatrol {
     Vec center;
     float angle;
     u64 startedAt;
-    u16 character;
+    i16 model, variation;
 };
 
 bool same(const sockaddr_in& a, const sockaddr_in& b) {
@@ -38,7 +42,8 @@ u64 challenge() {
     return seed;
 }
 
-std::optional<Sample> testPartner(const Sample& source, std::optional<TestPatrol>& patrol, u64 now) {
+std::optional<Sample> testPartner(const Sample& source, std::optional<TestPatrol>& patrol,
+                                  u64 now, u32 tick) {
     constexpr float radians = std::numbers::pi_v<float> / 180.f;
     if (!patrol) {
         const auto& pose = source.pose;
@@ -48,7 +53,9 @@ std::optional<Sample> testPartner(const Sample& source, std::optional<TestPatrol
         const auto angle = pose.aimYaw * 0.01f * radians;
         center[0] += std::cos(angle) * 3.7f;
         center[2] += std::sin(angle) * 3.7f;
-        patrol = TestPatrol{center, angle, now, static_cast<u16>(source.character == 3 ? 2 : 3)};
+        const auto index = source.model == 551 ? 3u : 2u;
+        patrol = TestPatrol{center, angle, now, static_cast<i16>(Characters[index].model),
+                            static_cast<i16>(Characters[index].outfit)};
     }
 
     auto pos = patrol->center;
@@ -65,7 +72,9 @@ std::optional<Sample> testPartner(const Sample& source, std::optional<TestPatrol
     bot.pose.rotation = packRotation({0.f, 0.f, 0.f, 1.f}).value();
     bot.pose.id = 1;
     bot.pose.flags = TestPartner;
-    bot.character = patrol->character;
+    bot.tick = tick;
+    bot.model = patrol->model;
+    bot.variation = patrol->variation;
     bot.weapon = NoWeapon;
     return bot;
 }
@@ -76,8 +85,9 @@ public:
         if (socket_ != INVALID_SOCKET) closesocket(socket_);
         if (started_) WSACleanup();
     }
-    bool open(const char* ip, u16 port, bool solo) {
+    bool open(const char* ip, u16 port, bool solo, bool verbose = true) {
         solo_ = solo;
+        verbose_ = verbose;
         WSADATA data{};
         error_ = WSAStartup(MAKEWORD(2, 2), &data);
         if (error_) return false;
@@ -110,21 +120,23 @@ public:
             return false;
         }
         port_ = ntohs(bindTo.sin_port);
+        now_ = GetTickCount64();
         return true;
     }
     u16 port() const { return port_; }
     int error() const { return error_; }
 
     void tick(u64 now) {
+        now_ = now;
         for (auto& peer : peers_) {
             if (peer.guest && now - peer.lastSeen > 5000) {
-                if (peer.confirmed) std::cout << "Player disconnected.\n";
+                if (peer.confirmed) std::cout << "Player disconnected." << std::endl;
                 peer = {};
                 if (solo_) patrol_.reset();
             }
         }
-        for (unsigned count = 0; count < 64; ++count) {
-            std::array<u8, 128> bytes{};
+        for (unsigned budget = 0; budget < 64; ++budget) {
+            std::array<u8, 512> bytes{};
             sockaddr_in from{};
             int addressSize = sizeof(from);
             const auto used = recvfrom(socket_, reinterpret_cast<char*>(bytes.data()),
@@ -136,29 +148,74 @@ public:
             }
             if (from.sin_family != AF_INET) continue;
             const auto data = decode({bytes.data(), static_cast<std::size_t>(used)});
-            if (data) incoming(from, *data, now);
+            if (!data) continue;
+            ++received_;
+            inbound_ += used;
+            incoming(from, *data, now);
         }
         for (std::size_t i = 0; i < peers_.size(); ++i) {
             auto& peer = peers_[i];
             if (!peer.confirmed) continue;
             const auto& other = peers_[1 - i];
             const auto fresh = [now](const Peer& p) {
-                return p.confirmed && p.pose && now - p.poseAt < 950;
+                return p.confirmed && p.count && now - p.poseAt < 950;
             };
-            auto outgoing = solo_ ? (fresh(peer) ? testPartner(*peer.pose, patrol_, now) : std::nullopt)
-                                  : (fresh(other) ? other.pose : std::nullopt);
-            if (outgoing) {
-                outgoing->pose.id = 1;
-                send(peer, {Message::State, peer.guest, peer.challenge, ++peer.outbound,
-                            outgoing->character, outgoing});
-            } else if (now >= nextHeartbeat_) {
-                send(peer, {Message::Spawn, peer.guest, peer.challenge, 0, NoCharacter, {}});
+            if (solo_) {
+                if (fresh(peer)) {
+                    const auto bot = testPartner(peer.latest, patrol_, now, ++soloTick_);
+                    if (bot) forward(peer, {bot->pose.id, *bot});
+                }
+            } else if (fresh(other)) {
+                // Relay the whole batch so the receiver keeps the same
+                // three-snapshot redundancy it would have had peer to peer.
+                MessageData state{};
+                state.kind = Message::State;
+                state.guest = peer.guest;
+                state.host = peer.challenge;
+                state.serial = ++peer.outbound;
+                state.ackEvent = peer.lastEvent;
+                state.count = other.count;
+                for (u8 s = 0; s < other.count; ++s) {
+                    state.samples[s] = other.batch[s];
+                    state.samples[s].pose.id = 1;
+                    // A real player must never be relayed as the solo test actor.
+                    state.samples[s].pose.flags &= static_cast<u16>(~TestPartner);
+                }
+                send(peer, state);
             }
         }
         if (now >= nextHeartbeat_) nextHeartbeat_ = now + 250;
+        if (verbose_ && now >= nextStats_) {
+            nextStats_ = now + 5000;
+            report();
+        }
+    }
+
+    unsigned peers() const {
+        unsigned count{};
+        for (const auto& peer : peers_) count += peer.confirmed ? 1u : 0u;
+        return count;
     }
 
 private:
+    void forward(Peer& peer, const std::pair<Entity, Sample>& bot) {
+        MessageData state{};
+        state.kind = Message::State;
+        state.guest = peer.guest;
+        state.host = peer.challenge;
+        state.serial = ++peer.outbound;
+        state.ackEvent = peer.lastEvent;
+        state.count = 1;
+        state.samples[0] = bot.second;
+        state.samples[0].pose.id = 1;
+        send(peer, state);
+    }
+
+    void report() {
+        std::cout << "peers " << peers() << " | in " << received_ << " pkts / " << inbound_
+                  << " B | out " << sent_ << " pkts / " << outbound_ << " B" << std::endl;
+    }
+
     void incoming(const sockaddr_in& from, const MessageData& data, u64 now) {
         Peer* peer{};
         Peer* seat{};
@@ -180,41 +237,74 @@ private:
             }
             if (peer) {
                 if (peer->confirmed) peer->lastSeen = now;
-                send(*peer, {Message::Welcome, peer->guest, peer->challenge, 0, NoCharacter, {}});
+                send(*peer, {Message::Welcome, peer->guest, peer->challenge, 0, 0, {}, 0, {}});
             }
             return;
         }
         if (!peer || data.host != peer->challenge) return;
-        if (data.kind == Message::Spawn || (data.kind == Message::State && data.sample &&
-            data.sample->pose.id == 2 && (!peer->pose || newer(data.serial, peer->inbound)))) {
-            if (!peer->confirmed) {
-                char address[INET_ADDRSTRLEN]{};
-                InetNtopA(AF_INET, &peer->address.sin_addr, address, sizeof(address));
-                std::cout << "Player joined from " << address << ".\n";
+        if (data.kind == Message::Spawn) {
+            confirm(*peer, now);
+            return;
+        }
+        if (data.kind == Message::State) {
+            if (!data.count) return;
+            if (peer->count && !newer(data.samples[data.count - 1].tick,
+                                      peer->batch[peer->count - 1].tick)) {
+                peer->lastSeen = now;
+                return;
             }
-            peer->confirmed = true;
+            confirm(*peer, now);
+            peer->batch = data.samples;
+            peer->count = data.count;
+            peer->latest = data.samples[data.count - 1];
+            peer->latest.pose.flags &= static_cast<u16>(~TestPartner);
+            peer->poseAt = now;
+            peer->inbound = data.serial;
+            peer->lastEvent = data.ackEvent;
+            return;
+        }
+        if (data.kind == Message::Event) {
+            const auto seatIndex = static_cast<std::size_t>(peer - peers_.data());
+            auto& target = peers_[1 - seatIndex];
+            if (target.confirmed) {
+                MessageData relay = data;
+                relay.guest = target.guest;
+                relay.host = target.challenge;
+                relay.serial = 0;
+                relay.ackEvent = target.lastEvent;
+                send(target, relay);
+            }
             peer->lastSeen = now;
-            if (data.sample) {
-                peer->pose = data.sample;
-                peer->pose->pose.flags &= static_cast<u16>(~TestPartner);
-                peer->poseAt = now;
-                peer->inbound = data.serial;
-            }
         }
     }
 
+    void confirm(Peer& peer, u64 now) {
+        if (!peer.confirmed) {
+            char address[INET_ADDRSTRLEN]{};
+            InetNtopA(AF_INET, &peer.address.sin_addr, address, sizeof(address));
+            std::cout << "Player joined from " << address << "." << std::endl;
+        }
+        peer.confirmed = true;
+        peer.lastSeen = now;
+    }
+
     void send(const Peer& peer, const MessageData& message) {
-        if (const auto bytes = encode(message))
-            sendto(socket_, reinterpret_cast<const char*>(bytes->bytes.data()),
-                   static_cast<int>(bytes->size), 0,
-                   reinterpret_cast<const sockaddr*>(&peer.address), sizeof(peer.address));
+        const auto bytes = encode(message);
+        if (!bytes) return;
+        ++sent_;
+        outbound_ += bytes->size;
+        sendto(socket_, reinterpret_cast<const char*>(bytes->bytes.data()),
+               static_cast<int>(bytes->size), 0,
+               reinterpret_cast<const sockaddr*>(&peer.address), sizeof(peer.address));
     }
 
     SOCKET socket_{INVALID_SOCKET};
-    bool started_{}, solo_{};
+    bool started_{}, solo_{}, verbose_{true};
     u16 port_{};
     int error_{};
-    u64 nextHeartbeat_{};
+    u64 nextHeartbeat_{}, nextStats_{}, now_{};
+    u32 soloTick_{};
+    u64 received_{}, inbound_{}, sent_{}, outbound_{};
     std::array<Peer, 2> peers_{};
     std::optional<TestPatrol> patrol_;
 };
@@ -226,19 +316,20 @@ int test(bool solo) {
         !first.open(Mode::Guest, "127.0.0.1", server.port()) ||
         !second.open(Mode::Guest, "127.0.0.1", server.port())) return 1;
     Sample left{}, right{};
-    left.character = 2;
+    left.model = 551;
+    left.variation = 0;
     left.weapon = 8;
     left.pose.id = 2;
     left.pose.rotation = packRotation({0.f, 0.f, 0.f, 1.f}).value();
     quantizePosition({-2171.f, 23.f, 2592.f}, left.pose.cell, left.pose.positionCm);
     left.pose.flags = TestPartner; // Flags from real players must never impersonate a test actor.
     right = left;
-    right.character = 5;
+    right.model = 646;
     right.weapon = 4;
     for (u64 now = 0; now < 3000; now += 33) {
         if (solo && now >= 1500) {
             left.pose.aimYaw = 18000;
-            left.character = 3;
+            left.model = 558;
             quantizePosition({-2164.f, 23.f, 2592.f}, left.pose.cell, left.pose.positionCm);
         }
         first.poll(now, left);
@@ -250,11 +341,11 @@ int test(bool solo) {
     const auto& received = *first.remote();
     if (solo) {
         const auto x = received.pose.cell[0] * 32.f + received.pose.positionCm[0] * 0.01f;
-        if (second.connected() || received.character != 3 || !(received.pose.flags & TestPartner) ||
-            std::abs(x - (-2167.3f)) > 0.025f) return 3;
+        if (second.connected() || received.model != Characters[3].model ||
+            !(received.pose.flags & TestPartner) || std::abs(x - (-2167.3f)) > 0.025f) return 3;
     } else {
-        if (!second.remote() || received.character != right.character || received.weapon != right.weapon ||
-            (received.pose.flags & TestPartner) || second.remote()->character != left.character ||
+        if (!second.remote() || received.model != right.model || received.weapon != right.weapon ||
+            (received.pose.flags & TestPartner) || second.remote()->model != left.model ||
             second.remote()->weapon != left.weapon) return 4;
     }
     return 0;
@@ -262,13 +353,43 @@ int test(bool solo) {
 }
 
 int main(int argc, char** argv) {
-    if (argc == 2 && std::string_view(argv[1]) == "--self-test") {
-        if (!validSessionAddress("26.1.2.3") || !validSessionAddress("192.168.1.50") ||
-            validSessionAddress("26.1.2.999") || validSessionAddress("0.0.0.0")) return 5;
-        const int relay = test(false);
-        const int solo = test(true);
-        if (relay || solo) std::cerr << "Relay test " << relay << ", solo test " << solo << '\n';
-        return relay || solo ? 1 : 0;
+    std::string mode;
+    std::string address = "127.0.0.1";
+    u16 port = Port;
+    for (int i = 1; i < argc; ++i) {
+        const std::string_view arg(argv[i]);
+        if (arg == "--self-test") {
+            if (!validSessionAddress("26.1.2.3") || !validSessionAddress("192.168.1.50") ||
+                validSessionAddress("26.1.2.999") || validSessionAddress("0.0.0.0")) return 5;
+            const int relay = test(false);
+            const int solo = test(true);
+            if (relay || solo) std::cerr << "Relay test " << relay << ", solo test " << solo << '\n';
+            return relay || solo ? 1 : 0;
+        } else if (arg == "--host" || arg == "--solo") {
+            mode = std::string(arg);
+            if (i + 1 < argc && argv[i + 1][0] != '-') address = argv[++i];
+        } else if (arg == "--port" && i + 1 < argc) {
+            port = static_cast<u16>(std::stoi(argv[++i]));
+        } else {
+            std::cerr << "usage: RDRCoopServer [--host <ipv4> | --solo <ipv4>] [--port N] | --self-test\n";
+            return 6;
+        }
+    }
+
+    if (!mode.empty()) {
+        Server server;
+        const bool solo = mode == "--solo";
+        if (!server.open(address.c_str(), port, solo)) {
+            std::cerr << "Could not listen on " << address << ':' << port << " (Winsock "
+                      << server.error() << ")." << std::endl;
+            return 2;
+        }
+        std::cout << "Listening on " << address << ':' << server.port()
+                  << (solo ? " | Solo test partner" : " | Waiting for two players") << std::endl;
+        for (;;) {
+            server.tick(GetTickCount64());
+            Sleep(33);
+        }
     }
 
     int lastFailure = 0;
@@ -286,17 +407,17 @@ int main(int argc, char** argv) {
             continue;
         }
         const bool solo = choice == "1";
-        std::string address = "127.0.0.1";
+        std::string selected = "127.0.0.1";
         if (!solo) {
             std::cout << "Enter this PC's LAN or Radmin IPv4 address [127.0.0.1]: " << std::flush;
             std::string input;
             if (!std::getline(std::cin, input)) return lastFailure;
-            if (!input.empty()) address = input;
+            if (!input.empty()) selected = input;
         }
 
         Server server;
-        if (!server.open(address.c_str(), Port, solo)) {
-            std::cerr << "Could not listen on " << address << ':' << Port << " (Winsock "
+        if (!server.open(selected.c_str(), Port, solo)) {
+            std::cerr << "Could not listen on " << selected << ':' << Port << " (Winsock "
                       << server.error() << ").\n";
             if (server.error() == WSAEADDRINUSE || server.error() == WSAEACCES)
                 std::cerr << "UDP port " << Port << " may already be in use. Close the other "
@@ -306,7 +427,7 @@ int main(int argc, char** argv) {
             lastFailure = 2;
             continue;
         }
-        std::cout << "Listening on " << address << ':' << server.port()
+        std::cout << "Listening on " << selected << ':' << server.port()
                   << (solo ? " | Solo test partner\n" : " | Waiting for two players\n")
                   << "Open RDR yourself. F9 > Server IP > Join. Ctrl+C stops the server.\n" << std::flush;
         for (;;) {
