@@ -10,6 +10,7 @@
 #include <cstring>
 #include <filesystem>
 #include <numbers>
+#include <atomic>
 #include <mutex>
 #include <string>
 #include <type_traits>
@@ -107,6 +108,14 @@ constexpr UINT64 GetObjectPosition = 0x31201B4C, GetObjectOrientation = 0x27B7D6
 constexpr UINT64 SetObjectPosition = 0xC5D796F8, SetObjectOrientation = 0xC8A4EE74;
 constexpr UINT64 CreateProp = 0xE351587D;
 }
+
+std::atomic_bool menuVisibleForInput{true};
+std::atomic_bool addressEditingForInput{};
+std::atomic_bool multiplayerForInput{};
+std::array<std::atomic_bool, 256> consumedMenuKeys{};
+HHOOK menuKeyboardHook{};
+DWORD menuKeyboardThread{};
+HMODULE pluginModule{};
 
 bool valid(Actor actor) { return actor && native<BOOL>(N::ActorValid, actor); }
 std::optional<u16> actorHealthPermille(Actor actor) {
@@ -1538,6 +1547,9 @@ public:
         applyWorld(now);
         if (canPlay) render(local, now);
         if (hud_) overlay(local, now);
+        menuVisibleForInput.store(hud_, std::memory_order_relaxed);
+        addressEditingForInput.store(addressDraft_.has_value(), std::memory_order_relaxed);
+        multiplayerForInput.store(network_.mode() != Mode::Offline, std::memory_order_relaxed);
     }
 
 private:
@@ -1621,6 +1633,11 @@ private:
         }
         if (key == VK_F11) { hud_ = true; beginAddressEdit(); return; }
         if (hud_ && addressDraft_) { editAddress(key); return; }
+        if (key == VK_ESCAPE && hud_) {
+            hud_ = false;
+            feedback_.clear();
+            return;
+        }
         if (key == VK_F12) { cycle(local, canPlay, now); return; }
         if (!hud_) return;
         if (key == VK_UP || key == VK_DOWN || key == VK_TAB) {
@@ -1923,10 +1940,68 @@ private:
 std::mutex keyMutex;
 std::array<DWORD, 32> pendingKeys{};
 std::size_t queuedKeys{};
-void keyHandler(DWORD key, WORD, BYTE, BOOL, BOOL alt, BOOL before, BOOL up) {
-    if (alt || before || up) return;
+bool menuOwnsKey(DWORD key) {
+    if (key == VK_F9 || key == VK_F11 || key == VK_F12) return true;
+    const bool menuVisible = menuVisibleForInput.load(std::memory_order_relaxed);
+    if (key == VK_ESCAPE)
+        return menuVisible || multiplayerForInput.load(std::memory_order_relaxed);
+    if (!menuVisible) return false;
+    if (key == VK_UP || key == VK_DOWN || key == VK_TAB || key == VK_RETURN) return true;
+    if (!addressEditingForInput.load(std::memory_order_relaxed)) return false;
+    return key == VK_BACK || (key >= '0' && key <= '9') ||
+           (key >= VK_NUMPAD0 && key <= VK_NUMPAD9) ||
+           key == VK_DECIMAL || key == VK_OEM_PERIOD;
+}
+
+bool queueMenuKey(DWORD key) {
     const std::lock_guard lock(keyMutex);
-    if (queuedKeys < pendingKeys.size()) pendingKeys[queuedKeys++] = key;
+    if (queuedKeys == pendingKeys.size()) return false;
+    pendingKeys[queuedKeys++] = key;
+    return true;
+}
+
+LRESULT CALLBACK menuKeyboardProc(int code, WPARAM key, LPARAM details) {
+    if (code != HC_ACTION || key > 255)
+        return CallNextHookEx(nullptr, code, key, details);
+
+    const auto flags = static_cast<ULONG_PTR>(details);
+    const auto keyCode = static_cast<std::size_t>(key);
+    const bool keyUp = (flags & (ULONG_PTR{1} << 31)) != 0;
+    if (keyUp) {
+        if (consumedMenuKeys[keyCode].exchange(false, std::memory_order_relaxed)) return 1;
+    } else if (!(flags & (ULONG_PTR{1} << 29))) {
+        const auto virtualKey = static_cast<DWORD>(key);
+        const bool menuVisible = menuVisibleForInput.load(std::memory_order_relaxed);
+        const bool block = menuVisible || menuOwnsKey(virtualKey) ||
+            (virtualKey == VK_ESCAPE &&
+             multiplayerForInput.load(std::memory_order_relaxed));
+        if (block) {
+            if (menuOwnsKey(virtualKey) && !queueMenuKey(virtualKey))
+                return CallNextHookEx(nullptr, code, key, details);
+            consumedMenuKeys[keyCode].store(true, std::memory_order_relaxed);
+            return 1;
+        }
+    }
+    return CallNextHookEx(nullptr, code, key, details);
+}
+
+DWORD updateMenuKeyboardHook() {
+    HWND foreground = GetForegroundWindow();
+    if (!foreground) return 0;
+    DWORD process{};
+    const DWORD thread = GetWindowThreadProcessId(foreground, &process);
+    if (!thread || process != GetCurrentProcessId()) return 0;
+    if (menuKeyboardHook && thread == menuKeyboardThread) return 0;
+    if (menuKeyboardHook) {
+        if (!UnhookWindowsHookEx(menuKeyboardHook)) return GetLastError();
+        menuKeyboardHook = nullptr;
+        menuKeyboardThread = 0;
+    }
+    if (!pluginModule) return ERROR_MOD_NOT_FOUND;
+    menuKeyboardHook = SetWindowsHookExW(WH_KEYBOARD, menuKeyboardProc, pluginModule, thread);
+    if (!menuKeyboardHook) return GetLastError();
+    menuKeyboardThread = thread;
+    return 0;
 }
 
 void scriptMain() {
@@ -1940,7 +2015,15 @@ void scriptMain() {
         return;
     }
     Gameplay game(root);
+    DWORD lastHookError{};
     for (;;) {
+        const DWORD hookError = updateMenuKeyboardHook();
+        if (hookError != lastHookError) {
+            if (hookError)
+                log(root / L"RDRCoop.log", "Could not install menu input hook: %lu",
+                    static_cast<unsigned long>(hookError));
+            lastHookError = hookError;
+        }
         std::array<DWORD, pendingKeys.size()> keys{};
         std::size_t count{};
         {
@@ -1957,10 +2040,10 @@ void scriptMain() {
 
 BOOL APIENTRY DllMain(HMODULE instance, DWORD reason, LPVOID reserved) {
     if (reason == DLL_PROCESS_ATTACH) {
+        pluginModule = instance;
         scriptRegister(instance, scriptMain);
-        keyboardHandlerRegister(keyHandler);
     } else if (reason == DLL_PROCESS_DETACH && !reserved) {
-        keyboardHandlerUnregister(keyHandler);
+        if (menuKeyboardHook) UnhookWindowsHookEx(menuKeyboardHook);
         scriptUnregister(instance);
     }
     return TRUE;

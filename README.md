@@ -127,7 +127,10 @@ Controls:
 | `F12` | cycle your character |
 | `Up` / `Down` / `Tab` | move the selection |
 | `Enter` | edit IP / join / use selection |
-| `Esc` | cancel IP editing |
+| `Esc` | cancel IP editing or close the HUD |
+
+While the HUD is visible, keyboard input is reserved for its controls so game binds do not also
+fire; press `F9` to hide the HUD and restore normal gameplay input.
 
 Logs go to `<game>/RDRCoop.log`.
 
