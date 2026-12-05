@@ -94,14 +94,17 @@ public:
         error_ = WSAStartup(MAKEWORD(2, 2), &data);
         if (error_) return false;
         started_ = true;
-        if (!validSessionAddress(ip) || (solo && std::string_view(ip) != "127.0.0.1")) {
+        const bool bindAll = ip && std::string_view(ip) == "0.0.0.0";
+        if (!ip || (solo && (bindAll || std::string_view(ip) != "127.0.0.1")) ||
+            (!solo && !bindAll && !validSessionAddress(ip))) {
             error_ = WSAEINVAL;
             return false;
         }
         sockaddr_in bindTo{};
         bindTo.sin_family = AF_INET;
         bindTo.sin_port = htons(port);
-        InetPtonA(AF_INET, ip, &bindTo.sin_addr);
+        if (bindAll) bindTo.sin_addr.s_addr = htonl(INADDR_ANY);
+        else InetPtonA(AF_INET, ip, &bindTo.sin_addr);
         socket_ = socket(AF_INET, SOCK_DGRAM, IPPROTO_UDP);
         if (socket_ == INVALID_SOCKET) {
             error_ = WSAGetLastError();
@@ -402,7 +405,7 @@ private:
 int test(bool solo) {
     Server server;
     UdpSession first, second;
-    if (!server.open("127.0.0.1", 0, solo) ||
+    if (!server.open(solo ? "127.0.0.1" : "0.0.0.0", 0, solo) ||
         !first.open(Mode::Guest, "127.0.0.1", server.port()) ||
         !second.open(Mode::Guest, "127.0.0.1", server.port())) return 1;
     Sample left{}, right{};
@@ -578,7 +581,7 @@ int reconnectTest() {
 
 int main(int argc, char** argv) {
     std::string mode;
-    std::string address = "127.0.0.1";
+    std::string address;
     u16 port = Port;
     for (int i = 1; i < argc; ++i) {
         const std::string_view arg(argv[i]);
@@ -606,13 +609,18 @@ int main(int argc, char** argv) {
     if (!mode.empty()) {
         Server server;
         const bool solo = mode == "--solo";
+        if (address.empty()) address = solo ? "127.0.0.1" : "0.0.0.0";
         if (!server.open(address.c_str(), port, solo)) {
             std::cerr << "Could not listen on " << address << ':' << port << " (Winsock "
                       << server.error() << ")." << std::endl;
             return 2;
         }
-        std::cout << "Listening on " << address << ':' << server.port()
+        std::cout << "Listening on " << (address == "0.0.0.0" ? "all interfaces" : address)
+                  << ':' << server.port()
                   << (solo ? " | Solo test partner" : " | Waiting for two players") << std::endl;
+        if (!solo)
+            std::cout << "Players connect using this PC's LAN/Radmin IPv4; allow inbound UDP "
+                      << server.port() << " through the firewall." << std::endl;
         for (;;) {
             server.tick(GetTickCount64());
             Sleep(33);
@@ -634,9 +642,9 @@ int main(int argc, char** argv) {
             continue;
         }
         const bool solo = choice == "1";
-        std::string selected = "127.0.0.1";
+        std::string selected = solo ? "127.0.0.1" : "0.0.0.0";
         if (!solo) {
-            std::cout << "Enter this PC's LAN or Radmin IPv4 address [127.0.0.1]: " << std::flush;
+            std::cout << "Bind IPv4 [0.0.0.0 = all interfaces]: " << std::flush;
             std::string input;
             if (!std::getline(std::cin, input)) return lastFailure;
             if (!input.empty()) selected = input;
@@ -654,9 +662,13 @@ int main(int argc, char** argv) {
             lastFailure = 2;
             continue;
         }
-        std::cout << "Listening on " << selected << ':' << server.port()
+        std::cout << "Listening on " << (selected == "0.0.0.0" ? "all interfaces" : selected)
+                  << ':' << server.port()
                   << (solo ? " | Solo test partner\n" : " | Waiting for two players\n")
                   << "Open RDR yourself. F9 > Server IP > Join. Ctrl+C stops the server.\n" << std::flush;
+        if (!solo)
+            std::cout << "Remote players enter this PC's LAN/Radmin IPv4 in RDRCoop.ini or the "
+                         "HUD and need UDP " << server.port() << " allowed through the firewall.\n";
         for (;;) {
             server.tick(GetTickCount64());
             Sleep(33);

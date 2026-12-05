@@ -50,7 +50,8 @@ Working:
 * character selection on both sides (John, Jack, Bonnie, Landon, Irish, Uncle, outfits)
 * mounted state, horse archetype, interpolated horse pose/velocity and rider attachment
 * headless relay server with transfer stats:
-  `RDRCoopServer --host <ipv4>`, `--solo <ipv4>` (test partner), `--self-test`
+  `RDRCoopServer --host [bind-ipv4]` (defaults to all interfaces),
+  `--solo 127.0.0.1` (test partner), `--self-test`
 
 Replication defaults: 34 ms send interval (~29.4 Hz), 133 ms playout delay, 125 ms maximum
 extrapolation, and a 9 m hard-snap threshold.
@@ -108,11 +109,14 @@ cmake --build probe/build --config Release
 2. Start the relay on one machine, either interactively or headless:
 
    ```bash
+   RDRCoopServer --host 0.0.0.0          # multiplayer, listen on LAN/Radmin interfaces
    RDRCoopServer --solo 127.0.0.1         # one game, synthetic test partner
    RDRCoopServer --self-test              # relay + solo loopback checks
    ```
 
-3. Both players open the HUD and set the host's IP, then Join.
+3. Both players open the HUD and enter the server PC's LAN/Radmin IPv4 address, then Join.
+   Allow inbound UDP port `27015` through the server PC's firewall. `0.0.0.0` is a server
+   bind address, not the address clients should enter; this setup supports LAN/Radmin VPN peers.
 
 Controls:
 
