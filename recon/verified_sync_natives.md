@@ -87,7 +87,13 @@ RDR.exe native-registration site. The SDK's nearby example fills an actor
 array, checks `IS_ACTOR_VALID`, skips the local player, and then processes the
 remaining handles. Filter those handles by `GET_POSITION` for a radius query.
 This helper supersedes the earlier assumption that the bundled SDK had no
-generic actor enumeration API.
+generic actor enumeration API. The optional protocol-v6 NPC sync uses the first
+relay slot as the authority, samples at most 24 valid actors within 55 m every
+400 ms, and sends their enum, variation, health/dead state, position, heading,
+and velocity. The peer creates local replicas and interpolates those snapshots;
+the relay only forwards authority messages and does not simulate NPC state.
+The replicated copies use the verified perception/reaction suppression and
+stand-still controls listed below, then receive the host's movement tasks.
 
 ### Verified native calls
 

@@ -276,7 +276,8 @@ private:
             }
             if (peer) {
                 if (peer->confirmed) peer->lastSeen = now;
-                send(*peer, {Message::Welcome, peer->guest, peer->challenge, 0, 0, {}, 0, {}});
+                const auto authority = peer == peers_.data() ? 1u : 0u;
+                send(*peer, {Message::Welcome, peer->guest, peer->challenge, authority, 0, {}, 0, {}});
             }
             return;
         }
@@ -305,6 +306,19 @@ private:
                 relay.guest = target.guest;
                 relay.host = target.challenge;
                 send(target, relay);
+            }
+            return;
+        }
+        if (data.kind == Message::Npc) {
+            confirm(*peer, now);
+            if (peer == peers_.data()) {
+                auto& target = peers_[1];
+                if (target.confirmed) {
+                    MessageData relay = data;
+                    relay.guest = target.guest;
+                    relay.host = target.challenge;
+                    send(target, relay);
+                }
             }
             return;
         }
@@ -427,7 +441,8 @@ int test(bool solo) {
         if (second.connected() || received.model != Characters[3].model ||
             !(received.pose.flags & TestPartner) || std::abs(x - (-2167.3f)) > 0.025f) return 3;
     } else {
-        if (!second.remote() || received.model != right.model || received.weapon != right.weapon ||
+        if (!first.worldAuthority() || second.worldAuthority() || !second.remote() ||
+            received.model != right.model || received.weapon != right.weapon ||
             (received.pose.flags & TestPartner) || !(received.activity & Mounted) ||
             received.mountModel != right.mountModel || received.mountPose.id != 1 ||
             received.mountPose.positionCm != right.mountPose.positionCm ||
@@ -447,6 +462,35 @@ int test(bool solo) {
             Sleep(1);
         }
         if (!doorRelayed) return 9;
+        NpcSnapshot npc{};
+        npc.id = 0x1240;
+        npc.model = Characters[0].model;
+        npc.healthPermille = 800;
+        npc.pose.id = npc.id;
+        npc.pose.rotation = packRotation({0.f, 0.f, 0.f, 1.f}).value();
+        if (!quantizePosition({-17.f, 1.f, 8.f}, npc.pose.cell, npc.pose.positionCm)) return 10;
+        first.submitNpcs(std::span<const NpcSnapshot>(&npc, 1));
+        bool npcRelayed{};
+        for (u64 now = 3600; now < 4200 && !npcRelayed; now += 33) {
+            first.poll(now, left);
+            second.poll(now, right);
+            server.tick(now);
+            for (const auto& receivedNpc : second.takeNpcs())
+                if (receivedNpc.sample.id == npc.id &&
+                    receivedNpc.sample.model == npc.model &&
+                    receivedNpc.sample.healthPermille == npc.healthPermille &&
+                    receivedNpc.sample.pose.positionCm == npc.pose.positionCm)
+                    npcRelayed = true;
+            Sleep(1);
+        }
+        if (!npcRelayed) return 11;
+        auto unauthorizedNpc = npc;
+        unauthorizedNpc.id = unauthorizedNpc.pose.id = 0x1241;
+        second.submitNpcs(std::span<const NpcSnapshot>(&unauthorizedNpc, 1));
+        second.poll(4200, right);
+        server.tick(4200);
+        first.poll(4201, left);
+        if (!first.takeNpcs().empty()) return 12;
     }
     return 0;
 }

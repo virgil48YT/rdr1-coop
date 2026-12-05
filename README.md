@@ -10,8 +10,8 @@ replacement for the original multiplayer code.
 
 Working:
 
-* UDP session over LAN, Radmin/VPN or direct IP — protocol **v5** (`Hello` / `Welcome` /
-  `Spawn` / `State` / `Event` / `Heartbeat` / `World` / `Door`). Both players must run the same build.
+* UDP session over LAN, Radmin/VPN or direct IP — protocol **v6** (`Hello` / `Welcome` /
+  `Spawn` / `State` / `Event` / `Heartbeat` / `World` / `Door` / `Npc`). Both players must run the same build.
 * **ped variation sync** — the peer's real model and variation travel on the wire, so any
   ped the build can stream is replicated, not just the ten entries in the picker. An outfit
   change is a variation write, not a respawn: the actor, blip and weapon survive it.
@@ -36,6 +36,10 @@ Working:
 * **toggleable door deltas** — nearby doors are sampled by world-position probes; only observed
   lock/open changes are sent, with repeated UDP delivery and local echo suppression. Disabled by
   default; add `[Sync]` / `Doors=1` to `<game>/RDRCoop.ini` to enable.
+* **toggleable NPC snapshots** — the first connected player is assigned world authority and
+  publishes nearby actors enumerated by `worldGetAllActors` every 400 ms (55 m interest radius,
+  at most 24 actors). The peer creates AI-suppressed replicas and interpolates their poses.
+  Disabled by default; enable with `Npcs=1` in the same `[Sync]` section.
 * **reliable events** — shots, death, normalized health and damage updates are resent every 120 ms
   until acknowledged in the peer's next snapshot (at most 6 attempts).
 * position, heading, gait, aim, weapon, frozen state, name tags, friend blips, HUD
@@ -53,7 +57,7 @@ Rough:
   discontinuities; animation phase and foot placement never match
 * health changes and damage to the remote replica are relayed; hit attribution, limb damage,
   hit reactions and ragdoll control are not yet synchronized
-* bounty/wanted state, horse whistling, NPCs and interactive props are not synchronized;
+* bounty/wanted state, horse whistling and interactive props are not synchronized;
   no verified bounty-state accessor is available yet
 * missions/quests are not synchronised; both players share one world state
 
@@ -125,6 +129,7 @@ disabled by default; add:
 ```ini
 [Sync]
 Doors=1
+Npcs=1
 ```
 
 ## Layout

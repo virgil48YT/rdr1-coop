@@ -14,6 +14,7 @@
 #include <string>
 #include <type_traits>
 #include <string_view>
+#include <unordered_map>
 #include <vector>
 #include <winver.h>
 
@@ -95,6 +96,7 @@ constexpr UINT64 DoorLocked = 0x19FB9518, DoorOpened = 0x211DD9D2;
 constexpr UINT64 DoorOpening = 0x52BB0836, SetDoorLock = 0x184924E2;
 constexpr UINT64 OpenDoorDirection = 0xAACB4435, SetDoorCurrentSpeed = 0x5BCFC899;
 constexpr UINT64 CloseDoorFast = 0xFEEC0767;
+constexpr UINT64 KillActor = 0x8B08ECA2;
 }
 
 bool valid(Actor actor) { return actor && native<BOOL>(N::ActorValid, actor); }
@@ -839,6 +841,266 @@ std::optional<Pose> capturePose(Actor actor, Entity id) {
     return pose;
 }
 
+class NpcSynchronizer {
+public:
+    void reset() {
+        for (auto& [id, npc] : replicas_) {
+            (void)id;
+            clearActor(npc);
+        }
+        replicas_.clear();
+        if (layout_ && native<BOOL>(N::ObjectValid, layout_))
+            native<void>(N::DestroyLayout, layout_);
+        layout_ = 0;
+        nextScan_ = 0;
+    }
+
+    void update(bool enabled, Actor local, u64 now, UdpSession& network,
+                const std::filesystem::path& path) {
+        if (!enabled) {
+            network.takeNpcs();
+            return;
+        }
+        for (const auto& received : network.takeNpcs()) {
+            const auto& sample = received.sample;
+            auto& npc = replicas_[sample.id];
+            if (npc.model != sample.model || npc.variation != sample.variation) {
+                clearActor(npc);
+                npc.history.clear();
+                npc.killed = false;
+                npc.model = sample.model;
+                npc.variation = sample.variation;
+            }
+            if (!npc.history.push(static_cast<double>(received.receivedAt),
+                                  sample.pose, sample.model)) continue;
+            npc.lastReceived = received.receivedAt;
+            npc.health = sample.healthPermille;
+            npc.dead = (sample.flags & NpcDead) != 0;
+        }
+
+        if (network.worldAuthority()) {
+            publish(local, now, network);
+            return;
+        }
+
+        for (auto it = replicas_.begin(); it != replicas_.end();) {
+            auto& npc = it->second;
+            if (!npc.lastReceived || now < npc.lastReceived ||
+                now - npc.lastReceived > 1800) {
+                clearActor(npc);
+                it = replicas_.erase(it);
+                continue;
+            }
+            const double renderAt = now > 250 ? double(now - 250) : 0.0;
+            const auto pose = npc.history.sample(renderAt, 125.0);
+            if (pose && ensureActor(it->first, npc, *pose, local, now, path))
+                moveActor(npc, *pose, now);
+            ++it;
+        }
+    }
+
+private:
+    struct ReplicaNpc {
+        MotionHistory history;
+        Actor actor{};
+        i16 model{-1}, variation{-1}, pendingModel{-1};
+        u16 health{1000}, appliedHealth{0xffff};
+        u64 lastReceived{}, requestAt{}, retryAt{}, nextMove{}, nextAiControl{};
+        float heading{NAN};
+        bool dead{}, killed{}, moving{}, standing{true};
+    };
+
+    void publish(Actor local, u64 now, UdpSession& network) {
+        if (!local || !valid(local) || now < nextScan_) return;
+        nextScan_ = now + NpcSendIntervalMs;
+        const auto center = position(local);
+        if (!finite(center)) return;
+        std::array<int, 256> handles{};
+        const auto found = worldGetAllActors(handles.data(), static_cast<int>(handles.size()));
+        const auto count = std::clamp(found, 0, static_cast<int>(handles.size()));
+        std::vector<std::pair<float, NpcSnapshot>> nearby;
+        nearby.reserve(24);
+        for (int i = 0; i < count; ++i) {
+            const Actor actor = handles[static_cast<std::size_t>(i)];
+            if (!actor || actor == local || !valid(actor) || native<BOOL>(N::IsPlayer, actor))
+                continue;
+            const auto point = position(actor);
+            if (!finite(point)) continue;
+            const float distance = distanceSquared(point, center);
+            if (distance > 55.f * 55.f) continue;
+            NpcSnapshot sample{};
+            sample.id = static_cast<Entity>(actor);
+            sample.model = static_cast<i16>(native<int>(N::ActorEnum, actor));
+            if (!knownModel(sample.model)) continue;
+            sample.variation = static_cast<i16>(
+                std::clamp(outfit(actor, sample.model), 0, 63));
+            const auto health = actorHealthPermille(actor);
+            const auto pose = capturePose(actor, sample.id);
+            if (!health || !pose) continue;
+            sample.healthPermille = *health;
+            sample.pose = *pose;
+            if (native<BOOL>(N::IsDead, actor)) sample.flags |= NpcDead;
+            nearby.emplace_back(distance, sample);
+        }
+        std::sort(nearby.begin(), nearby.end(),
+                  [](const auto& a, const auto& b) { return a.first < b.first; });
+        std::array<NpcSnapshot, 24> samples{};
+        const auto countToSend = std::min(samples.size(), nearby.size());
+        for (std::size_t i = 0; i < countToSend; ++i) samples[i] = nearby[i].second;
+        network.submitNpcs({samples.data(), countToSend});
+    }
+
+    bool ensureActor(Entity id, ReplicaNpc& npc, const RenderPose& pose, Actor local,
+                     u64 now, const std::filesystem::path& path) {
+        if (npc.actor && (!valid(npc.actor) || npc.actor == local ||
+                          native<BOOL>(N::IsPlayer, npc.actor))) {
+            clearActor(npc);
+        }
+        if (npc.actor) return true;
+        const auto model = static_cast<i16>(pose.model);
+        if (!knownModel(model)) return false;
+        if (npc.pendingModel != model) {
+            npc.pendingModel = model;
+            npc.requestAt = now;
+            npc.retryAt = 0;
+            native<void>(N::RequestActor, int(model), TRUE, FALSE);
+        }
+        if (now < npc.retryAt) return false;
+        if (!native<BOOL>(N::ActorLoaded, int(model), 0)) {
+            if (now - npc.requestAt >= StreamTimeout) {
+                npc.requestAt = now;
+                npc.retryAt = now + 1000;
+                native<void>(N::RequestActor, int(model), TRUE, FALSE);
+            }
+            return false;
+        }
+        if (!layout_ || !native<BOOL>(N::ObjectValid, layout_)) {
+            layout_ = native<Layout>(N::CreateLayout, "RDRCoopNpcLayout");
+            if (!layout_) {
+                npc.retryAt = now + 1000;
+                log(path, "CREATE_LAYOUT failed while spawning replicated NPC");
+                return false;
+            }
+        }
+        const Vector3 dst{pose.position[0], pose.position[1], pose.position[2]};
+        const float heading = 2.f * std::atan2(pose.rotation[1], pose.rotation[3]) / Rad;
+        const auto name = "RDRCoopNpc" + std::to_string(id);
+        const auto actor = native<Actor>(N::CreateActor, layout_, name.c_str(), int(model),
+            Vector2{dst.x, dst.y}, dst.z, Vector2{0.f, heading}, 0.f);
+        if (!valid(actor) || actor == local || native<BOOL>(N::IsPlayer, actor)) {
+            npc.retryAt = now + 1000;
+            return false;
+        }
+        npc.actor = actor;
+        native<void>(N::SetVariation, actor, int(npc.variation));
+        native<void>(N::Invulnerable, actor, TRUE);
+        native<void>(N::SetDrawActor, actor, TRUE);
+        suppressAi(actor, true);
+        native<void>(N::TaskStandStill, actor, -1.f, 0, 0);
+        npc.standing = true;
+        npc.moving = false;
+        npc.heading = NAN;
+        npc.appliedHealth = 0xffff;
+        npc.killed = false;
+        npc.nextMove = now;
+        return true;
+    }
+
+    void moveActor(ReplicaNpc& npc, const RenderPose& pose, u64 now) {
+        if (!npc.actor || !valid(npc.actor)) return;
+        if (npc.killed && !npc.dead) {
+            clearActor(npc);
+            npc.killed = false;
+            npc.requestAt = 0;
+            return;
+        }
+        if (npc.dead) {
+            if (!npc.killed) {
+                setActorHealthPermille(npc.actor, 0, false);
+                native<void>(N::KillActor, npc.actor);
+                npc.killed = true;
+            }
+            return;
+        }
+        if (npc.health != npc.appliedHealth) {
+            setActorHealthPermille(npc.actor, npc.health, false);
+            npc.appliedHealth = npc.health;
+        }
+
+        if (now >= npc.nextAiControl) {
+            suppressAi(npc.actor);
+            npc.nextAiControl = now + 1000;
+        }
+        const Vector3 target{pose.position[0], pose.position[1], pose.position[2]};
+        const auto actual = position(npc.actor);
+        if (!finite(target) || !finite(actual)) return;
+        const float errorSquared = distanceSquared(actual, target);
+        const bool snapped = errorSquared >
+            MotionHistory::TeleportDistanceMeters * MotionHistory::TeleportDistanceMeters;
+        if (snapped) {
+            native<void>(N::ClearTask, npc.actor);
+            NativeVector destination(target);
+            native<void>(N::Teleport, npc.actor, destination.data(), FALSE, FALSE, FALSE);
+            npc.standing = false;
+            npc.moving = false;
+            npc.nextMove = now;
+        }
+        const float vx = pose.velocity[0], vz = pose.velocity[2];
+        const float speed = std::hypot(vx, vz);
+        const bool moving = speed > 0.3f;
+        if (moving && (!npc.moving || now >= npc.nextMove)) {
+            if (npc.standing) native<void>(N::ClearTask, npc.actor);
+            const Vector3 lead{target.x + vx * 0.18f, target.y, target.z + vz * 0.18f};
+            const int gait = speed > 3.8f ? 3 : speed > 1.65f ? 2 : 1;
+            NativeVector destination(lead);
+            native<void>(N::MoveTo, npc.actor, destination.data(), gait);
+            native<void>(N::OverrideSpeed, npc.actor, std::clamp(speed, 0.4f, 9.f));
+            npc.nextMove = now + 250;
+            npc.standing = false;
+        } else if (!moving && !snapped && errorSquared > 0.45f * 0.45f &&
+                   now >= npc.nextMove) {
+            if (npc.standing) native<void>(N::ClearTask, npc.actor);
+            NativeVector destination(target);
+            native<void>(N::MoveTo, npc.actor, destination.data(), 1);
+            npc.nextMove = now + 250;
+            npc.standing = false;
+        } else if (!moving && (snapped || errorSquared <= 0.45f * 0.45f) &&
+                   !npc.standing) {
+            native<void>(N::TaskStandStill, npc.actor, -1.f, 0, 0);
+            npc.standing = true;
+        }
+        npc.moving = moving;
+        const float heading = 2.f * std::atan2(pose.rotation[1], pose.rotation[3]) / Rad;
+        if (!std::isfinite(npc.heading) ||
+            std::abs(std::remainder(heading - npc.heading, 360.f)) > 1.f) {
+            native<void>(N::SetHeading, npc.actor, heading, FALSE);
+            npc.heading = heading;
+        }
+    }
+
+    void suppressAi(Actor actor, bool clearTask = false) {
+        if (clearTask) native<void>(N::ClearTask, actor);
+        native<void>(N::DisablePerception, actor);
+        native<void>(N::SetWeaponReactions, actor, FALSE);
+        native<void>(N::SetWeaponReactionFlee, actor, FALSE);
+    }
+
+    void clearActor(ReplicaNpc& npc) {
+        if (valid(npc.actor) && !native<BOOL>(N::IsPlayer, npc.actor))
+            native<void>(N::DestroyActor, npc.actor);
+        npc.actor = 0;
+        npc.moving = false;
+        npc.standing = true;
+        npc.heading = NAN;
+        npc.appliedHealth = 0xffff;
+        npc.killed = false;
+    }
+
+    std::unordered_map<Entity, ReplicaNpc> replicas_;
+    Layout layout_{};
+    u64 nextScan_{};
+};
+
 struct LocalAttachment {
     Actor mount{};
     i16 model{NoMount};
@@ -941,7 +1203,9 @@ public:
                                  server.data(), static_cast<DWORD>(server.size()), ini_.c_str());
         server_ = validSessionAddress(server.data()) ? server.data() : "127.0.0.1";
         doorSyncEnabled_ = GetPrivateProfileIntA("Sync", "Doors", 0, ini_.c_str()) != 0;
+        npcSyncEnabled_ = GetPrivateProfileIntA("Sync", "Npcs", 0, ini_.c_str()) != 0;
         if (doorSyncEnabled_) log(log_, "Door sync enabled by RDRCoop.ini");
+        if (npcSyncEnabled_) log(log_, "Host-authoritative NPC sync enabled by RDRCoop.ini");
         log(log_, "Activated ScriptHook callback on target build %lu",
             static_cast<unsigned long>(TargetBuild));
     }
@@ -972,7 +1236,10 @@ public:
             }
         }
         if (local != lastLocal_ || active_ != previous) {
-            if (local != lastLocal_) doors_.reset();
+            if (local != lastLocal_) {
+                doors_.reset();
+                npcs_.reset();
+            }
             lastLocal_ = local;
             if (local) {
                 const auto model = native<int>(N::ActorEnum, local);
@@ -993,6 +1260,7 @@ public:
         } else {
             network_.takeDoors();
         }
+        npcs_.update(npcSyncEnabled_, local, now, network_, log_);
         for (const auto& event : network_.takeEvents()) handleEvent(event, local, now);
         applyPendingDamage(local);
         publishWorld(now);
@@ -1111,6 +1379,7 @@ private:
         history_ = {};
         mountHistory_ = {};
         doors_.reset();
+        npcs_.reset();
         serial_.reset();
         lastConnected_ = false;
         generation_ = network_.generation();
@@ -1203,7 +1472,7 @@ private:
     // how ambient peds, shop hours and patrols line up without any actor being
     // streamed - the script-layer equivalent of RAGE's host data sync.
     void publishWorld(u64 now) {
-        if (network_.mode() == Mode::Offline || !network_.connected() || now < nextWorldSend_)
+        if (!network_.worldAuthority() || !network_.connected() || now < nextWorldSend_)
             return;
         nextWorldSend_ = now + 1000;
         const auto time = native<int>(N::GetTimeOfDay);
@@ -1241,6 +1510,8 @@ private:
             replica_.reset();
             history_ = {};
             mountHistory_ = {};
+            doors_.reset();
+            npcs_.reset();
             serial_.reset();
             remoteHealth_.reset();
             remoteHealthPending_ = false;
@@ -1357,6 +1628,7 @@ private:
     MotionHistory history_;
     MotionHistory mountHistory_;
     DoorSynchronizer doors_;
+    NpcSynchronizer npcs_;
     LocalAttachment attachment_;
     std::optional<u32> serial_;
     Actor lastLocal_{};
@@ -1368,7 +1640,8 @@ private:
     std::optional<u16> pendingDamage_;
     u16 localHealth_{1000};
     u64 nextHealthAt_{}, nextShotEvent_{}, shotFlash_{}, nextShotLog_{};
-    bool localDead_{}, localHealthKnown_{}, remoteHealthPending_{}, doorSyncEnabled_{};
+    bool localDead_{}, localHealthKnown_{}, remoteHealthPending_{};
+    bool doorSyncEnabled_{}, npcSyncEnabled_{};
     u64 nextWorldSend_{}, nextWorldApply_{};
     int appliedWeather_{-1};
     std::size_t row_{};

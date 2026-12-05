@@ -97,6 +97,38 @@ bool doorCodecTest() {
     return true;
 }
 
+bool npcCodecTest() {
+    MessageData message{};
+    message.kind = Message::Npc;
+    message.guest = 11;
+    message.host = 17;
+    message.serial = 1;
+    message.npcCount = 1;
+    auto& npc = message.npcs[0];
+    npc.id = npc.pose.id = 42;
+    npc.model = Characters[0].model;
+    npc.variation = Characters[0].outfit;
+    npc.healthPermille = 750;
+    npc.pose.rotation = packRotation({0.f, 0.f, 0.f, 1.f}).value();
+    if (!quantizePosition({-125.5f, 4.f, 99.25f}, npc.pose.cell, npc.pose.positionCm))
+        return false;
+    const auto packet = encode(message);
+    const auto decoded = packet ? decode(packet->view()) : std::nullopt;
+    if (!decoded || decoded->npcCount != 1 ||
+        decoded->npcs[0].id != npc.id || decoded->npcs[0].model != npc.model ||
+        decoded->npcs[0].healthPermille != npc.healthPermille ||
+        decoded->npcs[0].pose.positionCm != npc.pose.positionCm) return false;
+    npc.flags = 0x80;
+    if (encode(message)) return false;
+    npc.flags = 0;
+    message.npcCount = 2;
+    message.npcs[1] = npc;
+    if (encode(message)) return false;
+    message.npcCount = 1;
+    message.serial = 0;
+    return !encode(message);
+}
+
 int main() {
     if (!motionHistoryTest()) {
         std::cerr << "Motion history failed jitter, ordering, mount, teleport, or attachment checks\n";
@@ -105,6 +137,10 @@ int main() {
     if (!doorCodecTest()) {
         std::cerr << "Door message codec validation failed\n";
         return 28;
+    }
+    if (!npcCodecTest()) {
+        std::cerr << "NPC message codec validation failed\n";
+        return 31;
     }
 
     UdpSession host, guest, extra;

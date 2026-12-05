@@ -10,11 +10,14 @@ inline constexpr u16 Port = 27015;
 inline constexpr u64 ConnectTimeoutMs = 8000;
 inline constexpr u32 TargetBuild = 49788435;
 inline constexpr u32 Magic = 0x31434452;
+// v6 adds host-authoritative nearby NPC snapshots to v5 door sync.
 // v5 adds reliable door-state deltas to v4 mount and host-world sync.
 // v4 adds mount state and host World messages to v3 state batches.
 // v3 adds challenge-bound heartbeats and reliable health/damage events to v2.
-inline constexpr u16 Version = 5;
+inline constexpr u16 Version = 6;
 inline constexpr u8 SnapshotsPerPacket = 3;
+inline constexpr u8 NpcsPerPacket = 8;
+inline constexpr u64 NpcSendIntervalMs = 400;
 inline constexpr u64 StateSendIntervalMs = SenderTickIntervalMs; // 34 ms, about 29.4 Hz
 inline constexpr u64 HeartbeatIntervalMs = 1000;
 // Four snapshots behind (133 ms at 30 Hz). 100 ms survived a clean LAN, but
@@ -27,7 +30,9 @@ inline constexpr unsigned DoorAttempts = 6;
 // is enough and leaves the snapshot channel untouched.
 inline constexpr u64 WorldSendIntervalMs = 1000;
 inline constexpr unsigned EventAttempts = 6;
-enum class Message : u8 { Hello = 1, Welcome, Spawn, State, Event, Heartbeat, World, Door };
+enum class Message : u8 {
+    Hello = 1, Welcome, Spawn, State, Event, Heartbeat, World, Door, Npc
+};
 enum class Mode { Offline, Host, Guest };
 struct Character {
     const char* name;
@@ -54,6 +59,7 @@ inline constexpr u16 LivePoseFlags = Aiming | GoldWeapon | Frozen | TestPartner;
 inline constexpr u16 Crouched = 1, Drawn = 2, Sprinting = 4, Mounted = 8;
 inline constexpr u16 LiveActivity = Crouched | Drawn | Sprinting | Mounted;
 inline constexpr i16 NoMount = -1;
+inline constexpr u8 NpcDead = 1;
 
 enum class EventKind : u8 {
     ShotFired = 1, Died = 2, Reloaded = 3, Whistled = 4, Health = 5, Damage = 6
@@ -93,6 +99,17 @@ struct DoorDelta {
     bool locked{}, open{};
     bool operator==(const DoorDelta&) const = default;
 };
+struct NpcSnapshot {
+    Entity id{};
+    i16 model{-1}, variation{};
+    u16 healthPermille{1000};
+    u8 flags{}; // bit 0: dead
+    Pose pose{};
+};
+struct ReceivedNpc {
+    NpcSnapshot sample{};
+    u64 receivedAt{};
+};
 struct MessageData {
     Message kind{};
     u64 guest{}, host{};
@@ -103,6 +120,8 @@ struct MessageData {
     Event event{};
     WorldState world{};
     DoorDelta door{};
+    std::array<NpcSnapshot, NpcsPerPacket> npcs{};
+    u8 npcCount{};
 };
 
 inline bool knownWeapon(i16 value) {
@@ -182,6 +201,27 @@ inline std::optional<Datagram> encode(const MessageData& data) {
         }
         writer.put((data.door.locked ? 1u : 0u) | (data.door.open ? 2u : 0u), 1);
         writer.put(data.door.id, 4);
+    } else if (data.kind == Message::Npc) {
+        if (!data.guest || !data.host || !data.serial || !data.npcCount ||
+            data.npcCount > NpcsPerPacket) return {};
+        writer.put(data.npcCount, 1);
+        for (u8 i = 0; i < data.npcCount; ++i) {
+            const auto& npc = data.npcs[i];
+            if (!npc.id || npc.pose.id != npc.id || !knownModel(npc.model) ||
+                !knownVariation(npc.variation) || npc.healthPermille > 1000 ||
+                (npc.flags & ~1u) || npc.pose.parent || npc.pose.attachmentRevision ||
+                npc.pose.flags) return {};
+            for (u8 previous = 0; previous < i; ++previous)
+                if (data.npcs[previous].id == npc.id) return {};
+            const auto snapshot = encodeSnapshot(0, npc.id, {&npc.pose, 1});
+            if (!snapshot) return {};
+            writer.put(npc.id, 4);
+            writer.put(static_cast<u16>(npc.model), 2);
+            writer.put(static_cast<u16>(npc.variation), 2);
+            writer.put(npc.healthPermille, 2);
+            writer.put(npc.flags, 1);
+            for (auto byte : snapshot->view().subspan(HeaderBytes + 1)) writer.put(byte, 1);
+        }
     }
     return writer.packet;
 }
@@ -201,6 +241,8 @@ inline std::optional<MessageData> decode(std::span<const u8> bytes) {
             if (data.host || data.serial || !reader.bytes.empty()) return {};
             break;
         case Message::Welcome:
+            if (!data.host || data.serial > 1 || !reader.bytes.empty()) return {};
+            break;
         case Message::Spawn:
             if (!data.host || data.serial || !reader.bytes.empty()) return {};
             break;
@@ -265,6 +307,33 @@ inline std::optional<MessageData> decode(std::span<const u8> bytes) {
             if ((flags & ~3u) || !data.door.id) return {};
             break;
         }
+        case Message::Npc: {
+            if (!data.host || !data.serial || reader.bytes.empty()) return {};
+            const auto count = reader.scalar<u8>();
+            constexpr std::size_t NpcBytes = 4 + 2 + 2 + 2 + 1 + PoseBytes;
+            if (!count || count > NpcsPerPacket ||
+                reader.bytes.size() != std::size_t(count) * NpcBytes) return {};
+            std::array<u8, 1 + PoseBytes> payload{};
+            payload[0] = 1;
+            for (u8 i = 0; i < count; ++i) {
+                auto& npc = data.npcs[i];
+                npc.id = reader.scalar<u32>();
+                npc.model = reader.scalar<i16>();
+                npc.variation = reader.scalar<i16>();
+                npc.healthPermille = reader.scalar<u16>();
+                npc.flags = reader.scalar<u8>();
+                if (!npc.id || !knownModel(npc.model) || !knownVariation(npc.variation) ||
+                    npc.healthPermille > 1000 || (npc.flags & ~1u)) return {};
+                for (std::size_t b = 0; b < PoseBytes; ++b) payload[b + 1] = reader.bytes[b];
+                reader.bytes = reader.bytes.subspan(PoseBytes);
+                if (!decodeSnapshot(Reader{payload}, {&npc.pose, 1}) || npc.pose.id != npc.id ||
+                    npc.pose.parent || npc.pose.attachmentRevision || npc.pose.flags) return {};
+                for (u8 previous = 0; previous < i; ++previous)
+                    if (data.npcs[previous].id == npc.id) return {};
+            }
+            data.npcCount = count;
+            break;
+        }
         case Message::Event: {
             if (!data.host || reader.bytes.size() != 9) return {};
             data.event.id = reader.scalar<u32>();
@@ -299,6 +368,7 @@ public:
     void poll(u64 milliseconds, const std::optional<Sample>& local);
     Mode mode() const;
     bool connected() const;
+    bool worldAuthority() const;
     bool timedOut() const;
     int error() const;
     u32 generation() const;
@@ -321,6 +391,8 @@ public:
     unsigned pendingEvents() const;
     bool queueDoor(const DoorDelta& door);
     std::vector<DoorDelta> takeDoors();
+    void submitNpcs(std::span<const NpcSnapshot> samples);
+    std::vector<ReceivedNpc> takeNpcs();
     // Host world state. Publish is throttled to one message a second by the
     // transport; the receiver keeps the newest one it decoded.
     void submitWorld(const WorldState& state);

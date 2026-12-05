@@ -42,11 +42,12 @@ struct UdpSession::State {
     SOCKET socket{INVALID_SOCKET};
     Mode mode{Mode::Offline};
     sockaddr_in peer{}, configured{};
-    bool winsock{}, connected{}, timedOut{};
+    bool winsock{}, connected{}, timedOut{}, worldAuthority{};
     int error{};
     u64 guest{}, host{}, lastPacket{}, nextHello{}, nextHeartbeatAt{}, receiveTime{};
     u64 nextStateAt{};
     u64 nextWorldAt{}, worldAt{};
+    u64 nextNpcAt{};
     std::optional<WorldState> pendingWorld, world;
     std::optional<u64> stateEpoch, lastStateSentAt;
     std::optional<u64> joinStarted;
@@ -84,11 +85,16 @@ struct UdpSession::State {
     std::vector<DoorDelta> doorInbox;
     u32 nextDoorId{}, lastDoorId{};
     bool seenDoor{};
+    std::vector<NpcSnapshot> pendingNpcs;
+    std::vector<ReceivedNpc> npcInbox;
+    u32 npcSerial{}, lastNpcSerial{};
+    bool seenNpcSerial{};
 
     void clearPeer(bool keepGuest = true) {
         const auto previousGuest = guest;
         peer = configured;
         connected = false;
+        worldAuthority = mode == Mode::Host;
         joinStarted.reset();
         guest = mode == Mode::Guest
             ? (keepGuest && previousGuest ? previousGuest : randomNonce()) : 0;
@@ -97,6 +103,7 @@ struct UdpSession::State {
         stateEpoch.reset();
         lastStateSentAt.reset();
         nextWorldAt = worldAt = 0;
+        nextNpcAt = 0;
         pendingWorld.reset();
         world.reset();
         serial = outTick = 0;
@@ -118,6 +125,10 @@ struct UdpSession::State {
         doorInbox.clear();
         nextDoorId = lastDoorId = 0;
         seenDoor = false;
+        pendingNpcs.clear();
+        npcInbox.clear();
+        npcSerial = lastNpcSerial = 0;
+        seenNpcSerial = false;
         ++generation;
     }
 
@@ -169,6 +180,7 @@ struct UdpSession::State {
         if (mode == Mode::Guest && data.kind == Message::Welcome) {
             if (host && host != data.host) return;
             host = data.host;
+            worldAuthority = data.serial == 1;
             lastPacket = now;
             if (!connected) send(peer, {Message::Spawn, guest, host, 0, 0, {}, 0, {}});
             connected = true;
@@ -198,6 +210,16 @@ struct UdpSession::State {
                 seenDoor = true;
                 doorInbox.push_back(data.door);
             }
+            lastPacket = now;
+            return;
+        }
+        if (data.kind == Message::Npc) {
+            if (worldAuthority ||
+                (seenNpcSerial && !newer(data.serial, lastNpcSerial))) return;
+            lastNpcSerial = data.serial;
+            seenNpcSerial = true;
+            for (u8 i = 0; i < data.npcCount; ++i)
+                npcInbox.push_back({data.npcs[i], now});
             lastPacket = now;
             return;
         }
@@ -393,6 +415,23 @@ void UdpSession::poll(u64 now, const std::optional<Sample>& local) {
             world.world = *s.pendingWorld;
             s.send(s.peer, world);
         }
+        if (!s.pendingNpcs.empty() && now >= s.nextNpcAt) {
+            s.nextNpcAt = now + NpcSendIntervalMs;
+            for (std::size_t offset = 0; offset < s.pendingNpcs.size();
+                 offset += NpcsPerPacket) {
+                MessageData npcs{};
+                npcs.kind = Message::Npc;
+                npcs.guest = s.guest;
+                npcs.host = s.host;
+                npcs.serial = ++s.npcSerial;
+                npcs.npcCount = static_cast<u8>(std::min<std::size_t>(
+                    NpcsPerPacket, s.pendingNpcs.size() - offset));
+                for (u8 i = 0; i < npcs.npcCount; ++i)
+                    npcs.npcs[i] = s.pendingNpcs[offset + i];
+                s.send(s.peer, npcs);
+            }
+            s.pendingNpcs.clear();
+        }
         for (auto it = s.outbox.begin(); it != s.outbox.end();) {
             if (now >= it->nextAt) {
                 if (it->attempts == 0) {
@@ -458,6 +497,20 @@ std::vector<DoorDelta> UdpSession::takeDoors() {
     return doors;
 }
 
+void UdpSession::submitNpcs(std::span<const NpcSnapshot> samples) {
+    auto& s = *state_;
+    if (!s.worldAuthority || !s.connected) return;
+    const auto count = std::min<std::size_t>(samples.size(), 24);
+    s.pendingNpcs.assign(samples.begin(), samples.begin() + count);
+}
+
+std::vector<ReceivedNpc> UdpSession::takeNpcs() {
+    auto& s = *state_;
+    std::vector<ReceivedNpc> samples;
+    samples.swap(s.npcInbox);
+    return samples;
+}
+
 void UdpSession::submitWorld(const WorldState& state) {
     auto& s = *state_;
     if (s.mode == Mode::Offline) return;
@@ -470,6 +523,7 @@ u64 UdpSession::worldReceivedAt() const { return state_->worldAt; }
 
 Mode UdpSession::mode() const { return state_->mode; }
 bool UdpSession::connected() const { return state_->connected; }
+bool UdpSession::worldAuthority() const { return state_->worldAuthority; }
 bool UdpSession::timedOut() const { return state_->timedOut; }
 int UdpSession::error() const { return state_->error; }
 u32 UdpSession::generation() const { return state_->generation; }
