@@ -11,6 +11,7 @@ struct RenderPose {
     Vec position, velocity;
     Quat rotation;
     float aimYaw, aimPitch; // degrees
+    i16 model{-1};
 };
 
 class MotionHistory {
@@ -19,14 +20,14 @@ public:
     static constexpr double SenderTickMs = static_cast<double>(SenderTickIntervalMs);
     static constexpr double MaximumExtrapolationMs = 125.0;
 
-    bool push(u32 tick, const Pose& pose) {
+    bool push(u32 tick, const Pose& pose, i16 model = -1) {
         if (wireLatest_ && !newer(tick, *wireLatest_)) return false;
         double expanded = static_cast<double>(tick);
         if (wireLatest_) {
             const auto delta = std::bit_cast<i32>(tick - *wireLatest_);
             expanded = expandedTick_ + delta;
         }
-        const bool accepted = push(expanded * SenderTickMs, pose);
+        const bool accepted = push(expanded * SenderTickMs, pose, model);
         if (accepted && (!wireLatest_ || newer(tick, *wireLatest_))) {
             wireLatest_ = tick;
             expandedTick_ = expanded;
@@ -34,7 +35,7 @@ public:
         return accepted;
     }
 
-    bool push(double timeMs, const Pose& pose) {
+    bool push(double timeMs, const Pose& pose, i16 model = -1) {
         if (!validPose(pose) || !std::isfinite(timeMs)) return false;
         if (id_ && pose.id != id_) clear();
         if (const auto* latest = latestFrame()) {
@@ -48,7 +49,7 @@ public:
             }
         }
         id_ = pose.id;
-        frames_[next_] = Frame{timeMs, pose};
+        frames_[next_] = Frame{timeMs, pose, model};
         next_ = (next_ + 1) % frames_.size();
         count_ = std::min(count_ + 1, frames_.size());
         if (!latestTime_ || timeMs > *latestTime_) latestTime_ = timeMs;
@@ -71,7 +72,7 @@ public:
             return {};
         }
 
-        auto rendered = render(before->pose);
+        auto rendered = render(before->pose, before->model);
         const auto& a = before->pose;
         if (!after) {
             const double elapsedMs = timeMs - before->timeMs;
@@ -88,7 +89,7 @@ public:
 
         const auto& b = after->pose;
         if (a.parent != b.parent || a.attachmentRevision != b.attachmentRevision) return rendered;
-        const auto end = render(b);
+        const auto end = render(b, after->model);
         const float t = static_cast<float>((timeMs - before->timeMs) /
                                            (after->timeMs - before->timeMs));
         for (std::size_t i = 0; i < 3; ++i) {
@@ -136,7 +137,7 @@ public:
     std::size_t size() const { return count_; }
 
 private:
-    struct Frame { double timeMs; Pose pose; };
+    struct Frame { double timeMs; Pose pose; i16 model; };
 
     static double distanceSquared(const Pose& a, const Pose& b) {
         double result{};
@@ -156,9 +157,9 @@ private:
         return latest;
     }
 
-    static RenderPose render(const Pose& pose) {
+    static RenderPose render(const Pose& pose, i16 model) {
         RenderPose result{pose.id, pose.parent, pose.attachmentRevision, pose.flags, {}, {}, {},
-                          pose.aimYaw * 0.01f, pose.aimPitch * 0.01f};
+                          pose.aimYaw * 0.01f, pose.aimPitch * 0.01f, model};
         for (std::size_t i = 0; i < 3; ++i) {
             result.position[i] = pose.cell[i] * 32.f + pose.positionCm[i] * 0.01f;
             result.velocity[i] = pose.velocityCms[i] * 0.01f;

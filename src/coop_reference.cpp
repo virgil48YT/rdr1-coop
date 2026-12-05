@@ -101,6 +101,26 @@ int main() {
             "initial motion point");
     require(quantizePosition({2.f, 0.f, 0.f}, second.cell, second.positionCm),
             "final motion point");
+    coop::live::MessageData mountState{};
+    mountState.kind = coop::live::Message::State;
+    mountState.guest = 17;
+    mountState.host = 29;
+    mountState.count = 1;
+    auto& mountSample = mountState.samples[0];
+    mountSample.pose = first;
+    mountSample.pose.attachmentRevision = 1;
+    mountSample.activity = coop::live::Mounted;
+    mountSample.mountModel = 511;
+    mountSample.mountPose = second;
+    mountSample.mountPose.attachmentRevision = 1;
+    const auto mountPacket = coop::live::encode(mountState);
+    const auto decodedMount = mountPacket ? coop::live::decode(mountPacket->view()) : std::nullopt;
+    require(decodedMount && decodedMount->samples[0].mountModel == mountSample.mountModel &&
+            decodedMount->samples[0].mountPose.positionCm == mountSample.mountPose.positionCm,
+            "mounted state round trip");
+    mountSample.mountModel = coop::live::NoMount;
+    require(!coop::live::encode(mountState), "mounted state requires a known mount archetype");
+
     require(motion.push(12.0, second) && motion.push(10.0, first), "reordered snapshots");
     const auto rendered = motion.sample(11.0, 125.0);
     require(rendered && rendered->position[0] == 1.f, "position interpolation");

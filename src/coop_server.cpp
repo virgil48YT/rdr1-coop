@@ -190,6 +190,7 @@ private:
         for (u8 i = 0; i < data.count; ++i) {
             state.samples[i] = data.samples[i];
             state.samples[i].pose.id = 1;
+            state.samples[i].mountPose.id = 1;
             state.samples[i].pose.flags &= static_cast<u16>(~TestPartner);
         }
         send(target, state);
@@ -349,6 +350,15 @@ int test(bool solo) {
     right = left;
     right.model = 646;
     right.weapon = 4;
+    if (!solo) {
+        right.activity = Mounted;
+        right.mountModel = 511;
+        right.pose.attachmentRevision = 3;
+        right.mountPose = right.pose;
+        right.mountPose.attachmentRevision = 3;
+        if (!quantizePosition({-2170.f, 23.f, 2592.f},
+                              right.mountPose.cell, right.mountPose.positionCm)) return 7;
+    }
     for (u64 now = 0; now < 3000; now += 33) {
         if (solo && now >= 1500) {
             left.pose.aimYaw = 18000;
@@ -378,7 +388,10 @@ int test(bool solo) {
             !(received.pose.flags & TestPartner) || std::abs(x - (-2167.3f)) > 0.025f) return 3;
     } else {
         if (!second.remote() || received.model != right.model || received.weapon != right.weapon ||
-            (received.pose.flags & TestPartner) || second.remote()->model != left.model ||
+            (received.pose.flags & TestPartner) || !(received.activity & Mounted) ||
+            received.mountModel != right.mountModel || received.mountPose.id != 1 ||
+            received.mountPose.positionCm != right.mountPose.positionCm ||
+            second.remote()->model != left.model ||
             second.remote()->weapon != left.weapon) return 4;
     }
     return 0;

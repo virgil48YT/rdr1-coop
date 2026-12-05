@@ -10,7 +10,7 @@ replacement for the original multiplayer code.
 
 Working:
 
-* UDP session over LAN, Radmin/VPN or direct IP — protocol **v3** (`Hello` / `Welcome` /
+* UDP session over LAN, Radmin/VPN or direct IP — protocol **v4** (`Hello` / `Welcome` /
   `Spawn` / `State` / `Event` / `Heartbeat`). Heartbeats keep a solo waiting session alive and
   prevent one client from being re-seated as its own second player. Both players must run the same build.
 * **ped variation sync** — the peer's real model and variation travel on the wire, so any
@@ -34,6 +34,7 @@ Working:
   every 120 ms until acknowledged in the peer's next snapshot (at most 6 attempts).
 * position, heading, gait, aim, weapon, frozen state, name tags, friend blips, HUD
 * character selection on both sides (John, Jack, Bonnie, Landon, Irish, Uncle, outfits)
+* mounted state, horse archetype, interpolated horse pose/velocity and rider attachment
 * headless relay server with transfer stats:
   `RDRCoopServer --host <ipv4>`, `--solo <ipv4>` (test partner), `--self-test`
 
@@ -46,7 +47,8 @@ Rough:
   discontinuities; animation phase and foot placement never match
 * health changes and damage to the remote replica are relayed; hit attribution, limb damage,
   hit reactions and ragdoll control are not yet synchronized
-* mounts, whistling for a horse, NPCs and door/object interactions are not synchronized
+* bounty/wanted state, horse whistling, NPCs and door/object interactions are not synchronized;
+  no verified bounty-state accessor is available yet
 * missions/quests are not synchronised; both players share one world state
 
 Parked research: [`recon/RAGE_NET_SALVAGE.md`](recon/RAGE_NET_SALVAGE.md) maps the

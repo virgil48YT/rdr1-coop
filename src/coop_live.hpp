@@ -10,12 +10,11 @@ inline constexpr u16 Port = 27015;
 inline constexpr u64 ConnectTimeoutMs = 8000;
 inline constexpr u32 TargetBuild = 49788435;
 inline constexpr u32 Magic = 0x31434452;
-// v3: adds a challenge-bound heartbeat and reliable health/damage events to v2.
-// v2 sends the sender's tick with every snapshot, batches three snapshots per
-// datagram so a single loss is invisible, carries the ped model/variation
-// instead of a fixed-list index, adds the activity word (posture, drawn
-// weapon) and a reliable event channel acknowledged by the peer's snapshot.
-inline constexpr u16 Version = 3;
+// v4 adds a timestamped mount pose and mount archetype to v3 state batches.
+// v3 adds a challenge-bound heartbeat and reliable health/damage events to v2.
+// v2 sends sender ticks, three redundant snapshots, ped model/variation,
+// activity, and a reliable event channel acknowledged by the peer's snapshot.
+inline constexpr u16 Version = 4;
 inline constexpr u8 SnapshotsPerPacket = 3;
 inline constexpr u64 StateSendIntervalMs = SenderTickIntervalMs; // 34 ms, about 29.4 Hz
 inline constexpr u64 HeartbeatIntervalMs = 1000;
@@ -48,6 +47,7 @@ inline constexpr u16 LivePoseFlags = Aiming | GoldWeapon | Frozen | TestPartner;
 // task the peer is in instead of guessing from velocity.
 inline constexpr u16 Crouched = 1, Drawn = 2, Sprinting = 4, Mounted = 8;
 inline constexpr u16 LiveActivity = Crouched | Drawn | Sprinting | Mounted;
+inline constexpr i16 NoMount = -1;
 
 enum class EventKind : u8 {
     ShotFired = 1, Died = 2, Reloaded = 3, Whistled = 4, Health = 5, Damage = 6
@@ -66,6 +66,8 @@ struct Sample {
     i16 variation{0};
     u16 activity{0};
     i16 weapon{NoWeapon};
+    i16 mountModel{NoMount};
+    Pose mountPose{};
 };
 struct ReceivedSample {
     Sample sample{};
@@ -96,7 +98,8 @@ inline const char* characterLabel(i16 model, i16 variation) {
     return index != NoCharacter ? Characters[index].name : "Player 2";
 }
 
-inline constexpr std::size_t StampedSampleBytes = 4 + 2 + 2 + 2 + 2 + PoseBytes; // tick + header + pose
+inline constexpr std::size_t StampedSampleBytes =
+    4 + 2 + 2 + 2 + 2 + PoseBytes + 2 + PoseBytes;
 inline std::optional<Datagram> encode(const MessageData& data) {
     Writer writer;
     writer.put(Magic, 4); writer.put(Version, 2); writer.put(TargetBuild, 4);
@@ -108,18 +111,29 @@ inline std::optional<Datagram> encode(const MessageData& data) {
         writer.put(data.count, 1);
         for (u8 i = 0; i < data.count; ++i) {
             const auto& sample = data.samples[i];
+            const bool mounted = (sample.activity & Mounted) != 0;
             if (!knownModel(sample.model) || !knownVariation(sample.variation) ||
                 (sample.activity & ~LiveActivity) || !knownWeapon(sample.weapon) ||
                 sample.pose.parent || (sample.pose.flags & ~LivePoseFlags) ||
+                (mounted != (sample.pose.attachmentRevision != 0)) ||
+                (mounted && (!knownModel(sample.mountModel) || sample.mountPose.parent ||
+                    sample.mountPose.id != sample.pose.id ||
+                    sample.mountPose.attachmentRevision != sample.pose.attachmentRevision)) ||
+                (!mounted && sample.mountModel != NoMount) ||
                 (i && sample.tick - data.samples[i - 1].tick >= 0x80000000u)) return {};
             const auto snapshot = encodeSnapshot(0, sample.pose.id, {&sample.pose, 1});
             if (!snapshot) return {};
+            const auto mountSnapshot = encodeSnapshot(0, sample.pose.id,
+                {mounted ? &sample.mountPose : &sample.pose, 1});
+            if (!mountSnapshot) return {};
             writer.put(sample.tick, 4);
             writer.put(static_cast<u16>(sample.model), 2);
             writer.put(static_cast<u16>(sample.variation), 2);
             writer.put(sample.activity, 2);
             writer.put(static_cast<u16>(sample.weapon), 2);
             for (auto byte : snapshot->view().subspan(HeaderBytes + 1)) writer.put(byte, 1);
+            writer.put(static_cast<u16>(mounted ? sample.mountModel : NoMount), 2);
+            for (auto byte : mountSnapshot->view().subspan(HeaderBytes + 1)) writer.put(byte, 1);
         }
         writer.put(data.ackEvent, 4);
     } else if (data.kind == Message::Event) {
@@ -168,6 +182,8 @@ inline std::optional<MessageData> decode(std::span<const u8> bytes) {
                 sample.variation = static_cast<i16>(reader.get(2));
                 sample.activity = reader.scalar<u16>();
                 sample.weapon = static_cast<i16>(reader.get(2));
+                sample.mountModel = NoMount;
+                const bool mounted = (sample.activity & Mounted) != 0;
                 if (!knownModel(sample.model) || !knownVariation(sample.variation) ||
                     (sample.activity & ~LiveActivity) || !knownWeapon(sample.weapon)) return {};
                 std::array<u8, 1 + PoseBytes> payload{};
@@ -175,7 +191,17 @@ inline std::optional<MessageData> decode(std::span<const u8> bytes) {
                 for (std::size_t b = 0; b < PoseBytes; ++b) payload[b + 1] = reader.bytes[b];
                 reader.bytes = reader.bytes.subspan(PoseBytes);
                 if (!decodeSnapshot(Reader{payload}, {&sample.pose, 1}) || sample.pose.parent ||
-                    sample.pose.attachmentRevision || (sample.pose.flags & ~LivePoseFlags)) return {};
+                    (sample.pose.flags & ~LivePoseFlags) ||
+                    (mounted != (sample.pose.attachmentRevision != 0))) return {};
+                sample.mountModel = reader.scalar<i16>();
+                for (std::size_t b = 0; b < PoseBytes; ++b) payload[b + 1] = reader.bytes[b];
+                reader.bytes = reader.bytes.subspan(PoseBytes);
+                if (!decodeSnapshot(Reader{payload}, {&sample.mountPose, 1}) ||
+                    sample.mountPose.parent ||
+                    (mounted && (!knownModel(sample.mountModel) ||
+                        sample.mountPose.id != sample.pose.id ||
+                        sample.mountPose.attachmentRevision != sample.pose.attachmentRevision)) ||
+                    (!mounted && sample.mountModel != NoMount)) return {};
                 if (i && sample.pose.id != data.samples[0].pose.id) return {};
                 if (i && sample.tick - data.samples[i - 1].tick >= 0x80000000u) return {};
                 data.samples[i] = sample;

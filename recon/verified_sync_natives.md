@@ -198,3 +198,45 @@ but none of these proves that all ambient schedules are permanently disabled.
 Do not treat the opaque `AI_BEHAVIOR_SET_ALLOW` arguments, the combat-state-
 machine toggle, or `SET_ACTOR_STOP_UPDATE` as a safe blanket AI-off switch
 without further signature/behavior verification.
+
+## Mount detection and actor attachment
+
+The following mount natives are registered in the local executable. Registration
+addresses are initializer VAs, not handler implementation addresses. The SDK
+declares `Mount` as `int` in `sdk/inc/types.h:20`.
+
+| Native | Hash | Local registration VA | SDK/NativeDB signature | PC script evidence |
+|---|---:|---:|---|---|
+| `IS_ACTOR_RIDING` | `0xA6BBE769` | `0x140291F09` | `BOOL(Actor)` | PC scripts query rider state |
+| `IS_ACTOR_MOUNTED` | `0xA3AB3708` | `0x140291F35` | `BOOL(Actor)` | `twinrocks.c` checks the mount actor |
+| `GET_RIDER` | `0x88A283E5` | `0x140291F4B` | `Actor(Mount)` | Registered and typed; no confirming call site found |
+| `GET_MOUNT` | `0xDD31EC4E` | `0x140291F61` | `Mount(Actor)` | PC scripts obtain a mount from an actor |
+| `ACTOR_MOUNT_ACTOR` | `0xC28242F4` | `0x140291F8D` | `void(Actor, Actor)` | PC scripts pass rider, then mount actor |
+| `TASK_MOUNT` | `0xB6131204` | `0x140C17DD5` | `void(Any, Any, Any, Any, Any, Any)` | PC calls show rider, mount, then `0, 1, mode, 2147483647`; some task-sequence calls pass `false` in the first slot |
+| `TASK_DISMOUNT` | `0x5DEF5C4A` | `0x140C17A65` | `void(Any, Any)` | PC task-sequence calls pass `false, 1`; this does not establish a direct actor parameter |
+| `ACTOR_DISMOUNT_NOW` | `0x0666B436` | `0x140AD6325` | `void(Actor)` | No PC call site found |
+| `GET_ACTORS_HORSE` | `0x8DDE894F` | `0x140C43087` | `Actor(Actor)` | `twinrocks.c` calls it with the player actor |
+
+`GET_ACTOR_ENUM`, `CREATE_ACTOR_IN_LAYOUT`, `GET_POSITION`, `GET_HEADING`,
+and `SET_ACTOR_RIDEABLE` have their own SDK declarations; actor enum is an
+archetype identifier, not a model hash. The current evidence supports reading
+the rider's horse actor and enum, creating an actor from that enum, querying
+mounted state, and attaching a rider. `TASK_MOUNT`/`TASK_DISMOUNT` retain
+opaque `Any` signatures; do not guess task-sequence flags or timing arguments
+for direct use. Although `ACTOR_DISMOUNT_NOW` has a typed SDK wrapper and a
+local registration, no inspected PC script demonstrates its behavior.
+
+## Bounty and wanted-state access
+
+No verified native read/write pair for player bounty or wanted level was found
+in the bundled SDK, NativeDB, local registrations inspected for this audit, or
+the searched PC scripts. In particular, do not treat the HUD-only
+`WANTEDFX_SET_LEVEL` as authoritative game state.
+
+The SDK declares `GET_SAGPLAYER_STAT_INT(Any) -> int` and
+`SET_SAGPLAYER_STAT_INT(int, float) -> int`. PC save scripts call the getter
+with generic statistic indices (including 0 through 7), but neither the
+NativeDB entry nor those call sites identify an index as bounty/wanted state;
+the setter has no confirming PC call site. These generic statistics are not
+evidence for a bounty accessor or a safely typed setter, so bounty sync remains
+blocked pending a named field/signature or another verified state path.

@@ -45,13 +45,47 @@ bool motionHistoryTest() {
     attached.attachmentRevision = 1;
     if (!history.push(107u, attached) || history.size() != 1) return false;
     const auto reset = history.sample(107, 0.f, step);
-    return reset && reset->parent == 77 &&
-           std::abs(reset->position[0] - 15.f) < 0.01f;
+    if (!reset || reset->parent != 77 || std::abs(reset->position[0] - 15.f) >= 0.01f)
+        return false;
+
+    auto mounted = player(2, Characters[0].model, Characters[0].outfit, NoWeapon);
+    mounted.activity = Mounted;
+    mounted.pose.attachmentRevision = 4;
+    mounted.mountModel = 511;
+    mounted.mountPose = mounted.pose;
+    if (!quantizePosition({2.f, 0.f, 0.f}, mounted.mountPose.cell,
+                          mounted.mountPose.positionCm)) return false;
+    mounted.mountPose.velocityCms = {200, 0, 0};
+    MessageData state{};
+    state.kind = Message::State;
+    state.guest = 1;
+    state.host = 2;
+    state.count = 1;
+    state.samples[0] = mounted;
+    const auto packet = encode(state);
+    const auto decoded = packet ? decode(packet->view()) : std::nullopt;
+    if (!decoded || !(decoded->samples[0].activity & Mounted) ||
+        decoded->samples[0].mountModel != mounted.mountModel ||
+        decoded->samples[0].mountPose.positionCm != mounted.mountPose.positionCm ||
+        decoded->samples[0].pose.attachmentRevision != mounted.pose.attachmentRevision)
+        return false;
+
+    state.samples[0].mountModel = NoMount;
+    if (encode(state)) return false;
+
+    MotionHistory mountHistory;
+    Pose horseFirst = mounted.mountPose, horseLast = mounted.mountPose;
+    if (!quantizePosition({4.f, 0.f, 0.f}, horseLast.cell, horseLast.positionCm) ||
+        !mountHistory.push(200u, horseFirst, mounted.mountModel) ||
+        !mountHistory.push(202u, horseLast, mounted.mountModel)) return false;
+    const auto horse = mountHistory.sample(201, 0.f, step);
+    return horse && horse->model == mounted.mountModel &&
+           std::abs(horse->position[0] - 3.f) < 0.01f;
 }
 
 int main() {
     if (!motionHistoryTest()) {
-        std::cerr << "Motion history failed jitter, ordering, teleport, or attachment checks\n";
+        std::cerr << "Motion history failed jitter, ordering, mount, teleport, or attachment checks\n";
         return 27;
     }
 
@@ -232,5 +266,5 @@ int main() {
     if (guest.timedOut() || guest.mode() != Mode::Guest) return 7;
     guest.poll(t + ConnectTimeoutMs, second);
     if (!guest.timedOut() || guest.mode() != Mode::Offline || guest.connected()) return 8;
-    std::cout << "Winsock loopback passed: cadence, burst drain, ordering, ped sync, playout, events\n";
+    std::cout << "Winsock loopback passed: cadence, burst drain, ordering, ped/mount sync, playout, events\n";
 }

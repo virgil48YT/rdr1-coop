@@ -71,7 +71,9 @@ constexpr UINT64 GiveWeapon = 0x6AA0EAF2, PutWeaponInHand = 0x8F4B473D, RemoveWe
 constexpr UINT64 IsGold = 0x6DBD1DDB, SetGold = 0xAE44869D;
 constexpr UINT64 AddBlip = 0xEFB9362F, BlipValid = 0xDCC10BA9, RemoveBlip = 0xD8C3C1CD;
 constexpr UINT64 BlipName = 0xDC249B12, Project = 0xBB3CDF72;
-constexpr UINT64 IsPaused = 0x57246C02, CutscenePlaying = 0xA61FA36B, IsMounted = 0xA3AB3708;
+constexpr UINT64 IsPaused = 0x57246C02, CutscenePlaying = 0xA61FA36B;
+constexpr UINT64 IsRiding = 0xA6BBE769, GetActorsHorse = 0x8DDE894F;
+constexpr UINT64 ActorMountActor = 0xC28242F4, ActorDismountNow = 0x0666B436;
 constexpr UINT64 IsCrouching = 0xF6BF4242, IsWeaponDrawn = 0xAB5FB5AC, IsDead = 0x0D798FFE;
 constexpr UINT64 ActorHealth = 0xF246F15D, ActorMaxHealth = 0xB69A84AF;
 constexpr UINT64 SetActorHealth = 0xFA090024;
@@ -212,7 +214,8 @@ public:
         attachmentKnown_ = false;
     }
 
-    void update(u64 now, const RenderPose& pose, const Sample& state, Actor local,
+    void update(u64 now, const RenderPose& pose, const RenderPose* mountPose,
+                const Sample& state, Actor local,
                 Vector3 localPos, UdpSession& network, const char* tag,
                 const std::filesystem::path& path) {
         Vector3 dst{pose.position[0], pose.position[1], pose.position[2]};
@@ -232,6 +235,10 @@ public:
         }
         const float heading = 2.f * std::atan2(pose.rotation[1], pose.rotation[3]) / Rad;
         const bool solo = (pose.flags & TestPartner) != 0;
+        const bool attachmentChanged = attachmentKnown_ &&
+                                       pose.attachmentRevision != attachmentRevision_;
+        attachmentKnown_ = true;
+        attachmentRevision_ = pose.attachmentRevision;
         // Without this the spawn path re-runs on the next frame and every
         // attempt leaks a handle before the previous one is destroyed.
         if (!actor_ && now < respawnAt_) return;
@@ -285,6 +292,22 @@ public:
                 lastRemoteHealth_ = *health;
             }
         }
+        if (pose.attachmentRevision) {
+            if (!mountPose || mountPose->model < 0 ||
+                !updateMount(now, *mountPose, attachmentChanged, local, path)) return;
+            if (!attached_) {
+                native<void>(N::ActorMountActor, actor_, mountActor_);
+                attached_ = true;
+                nextMountAttach_ = now + 500;
+            } else if (now >= nextMountAttach_ &&
+                       !native<BOOL>(N::IsRiding, actor_)) {
+                native<void>(N::ActorMountActor, actor_, mountActor_);
+                nextMountAttach_ = now + 500;
+            }
+            updateWeapon(now, state.weapon, (state.pose.flags & GoldWeapon) != 0);
+            return;
+        }
+        if (attached_ || mountActor_) clearMount();
         const bool aims = (pose.flags & Aiming) && state.weapon >= 0;
         const bool frozen = (pose.flags & Frozen) != 0;
         const auto& velocity = state.pose.velocityCms;
@@ -300,10 +323,6 @@ public:
         constexpr float SnapDistance = static_cast<float>(MotionHistory::TeleportDistanceMeters);
         constexpr float DriftDistance = 0.45f;
         const float errorSquared = finite(actual) ? distanceSquared(actual, dst) : 1e9f;
-        const bool attachmentChanged = attachmentKnown_ &&
-                                       pose.attachmentRevision != attachmentRevision_;
-        attachmentKnown_ = true;
-        attachmentRevision_ = pose.attachmentRevision;
         const bool snapped = attachmentChanged || errorSquared > SnapDistance * SnapDistance;
         if (snapped) {
             native<void>(N::ClearTask, actor_);
@@ -384,12 +403,130 @@ public:
     }
 
 private:
+    void clearMount() {
+        if (attached_ && valid(actor_)) native<void>(N::ActorDismountNow, actor_);
+        attached_ = false;
+        if (valid(mountActor_) && !native<BOOL>(N::IsPlayer, mountActor_))
+            native<void>(N::DestroyActor, mountActor_);
+        mountActor_ = 0;
+        mountModel_ = pendingMountModel_ = -1;
+        mountAttachmentRevision_ = 0;
+        mountMoving_ = mountStanding_ = false;
+        mountRequestAt_ = mountRetry_ = nextMountMove_ = nextMountAttach_ = 0;
+        mountHeading_ = NAN;
+    }
+
+    bool updateMount(u64 now, const RenderPose& pose, bool attachmentChanged,
+                     Actor local, const std::filesystem::path& path) {
+        if (!knownModel(pose.model)) return false;
+        Vector3 dst{pose.position[0], pose.position[1], pose.position[2]};
+        if (!finite(dst) || (dst.x == 0.f && dst.y == 0.f && dst.z == 0.f))
+            return false;
+        const float heading = 2.f * std::atan2(pose.rotation[1], pose.rotation[3]) / Rad;
+        if (attachmentChanged || mountModel_ != pose.model ||
+            (mountAttachmentRevision_ && mountAttachmentRevision_ != pose.attachmentRevision))
+            clearMount();
+        if (mountActor_ && (!valid(mountActor_) || mountActor_ == local ||
+                            mountActor_ == actor_ || native<BOOL>(N::IsPlayer, mountActor_)))
+            clearMount();
+        if (!mountActor_) {
+            if (pendingMountModel_ != pose.model) {
+                pendingMountModel_ = pose.model;
+                mountRequestAt_ = now;
+                mountRetry_ = 0;
+                native<void>(N::RequestActor, int(pose.model), TRUE, FALSE);
+                log(path, "Requested remote mount model %d", pose.model);
+            }
+            if (now < mountRetry_) return false;
+            if (!native<BOOL>(N::ActorLoaded, int(pose.model), 0)) {
+                if (now - mountRequestAt_ >= StreamTimeout) {
+                    mountRequestAt_ = now;
+                    mountRetry_ = now + 1000;
+                    native<void>(N::RequestActor, int(pose.model), TRUE, FALSE);
+                    log(path, "Remote mount model %d streaming timeout", pose.model);
+                }
+                return false;
+            }
+            if (!layout_ || !native<BOOL>(N::ObjectValid, layout_)) {
+                layout_ = native<Layout>(N::CreateLayout, "RDRCoopReplicaLayout");
+                if (!layout_) {
+                    mountRetry_ = now + 1000;
+                    log(path, "CREATE_LAYOUT failed while spawning remote mount");
+                    return false;
+                }
+            }
+            mountActor_ = native<Actor>(N::CreateActor, layout_, "RDRCoopRemoteMount",
+                int(pose.model), Vector2{dst.x, dst.y}, dst.z, Vector2{0, heading}, 0.f);
+            if (!valid(mountActor_) || mountActor_ == local || mountActor_ == actor_ ||
+                native<BOOL>(N::IsPlayer, mountActor_)) {
+                mountActor_ = 0;
+                mountRetry_ = now + 1000;
+                log(path, "Remote mount spawn rejected for model %d", pose.model);
+                return false;
+            }
+            mountModel_ = pose.model;
+            mountAttachmentRevision_ = pose.attachmentRevision;
+            native<void>(N::SetDrawActor, mountActor_, TRUE);
+            native<void>(N::ClearTask, mountActor_);
+            native<void>(N::DisablePerception, mountActor_);
+            native<void>(N::TaskStandStill, mountActor_, -1.f, 0, 0);
+            mountStanding_ = true;
+            mountMoving_ = false;
+            mountHeading_ = NAN;
+            nextMountMove_ = now;
+        }
+
+        const auto actual = position(mountActor_);
+        if (!finite(actual)) return false;
+        const float vx = pose.velocity[0], vz = pose.velocity[2];
+        const float speed = std::hypot(vx, vz);
+        const bool moves = speed > 0.30f;
+        constexpr float driftDistance = 0.45f;
+        const float errorSquared = distanceSquared(actual, dst);
+        const bool snapped = errorSquared >
+            MotionHistory::TeleportDistanceMeters * MotionHistory::TeleportDistanceMeters;
+        if (snapped) {
+            native<void>(N::ClearTask, mountActor_);
+            mountMoving_ = mountStanding_ = false;
+            nextMountMove_ = now;
+            NativeVector destination(dst);
+            native<void>(N::Teleport, mountActor_, destination.data(), FALSE, FALSE, FALSE);
+        }
+        if (moves && (!mountMoving_ || now >= nextMountMove_)) {
+            if (mountStanding_) native<void>(N::ClearTask, mountActor_);
+            NativeVector destination({dst.x + vx * 0.26f, dst.y, dst.z + vz * 0.26f});
+            const int gait = speed > 3.8f ? 3 : speed > 1.65f ? 2 : 1;
+            native<void>(N::MoveTo, mountActor_, destination.data(), gait);
+            nextMountMove_ = now + 140;
+            mountStanding_ = false;
+        } else if (!snapped && !moves && now >= nextMountMove_ &&
+                   errorSquared > driftDistance * driftDistance) {
+            if (mountStanding_) native<void>(N::ClearTask, mountActor_);
+            NativeVector destination(dst);
+            native<void>(N::MoveTo, mountActor_, destination.data(), 1);
+            nextMountMove_ = now + 200;
+            mountStanding_ = false;
+        } else if (!moves && (snapped || errorSquared <= driftDistance * driftDistance) &&
+                   !mountStanding_) {
+            native<void>(N::TaskStandStill, mountActor_, -1.f, 0, 0);
+            mountStanding_ = true;
+        }
+        mountMoving_ = moves;
+        if (!std::isfinite(mountHeading_) ||
+            std::abs(std::remainder(heading - mountHeading_, 360.f)) > 0.5f) {
+            native<void>(N::SetHeading, mountActor_, heading, FALSE);
+            mountHeading_ = heading;
+        }
+        return true;
+    }
+
     void removeBlip() {
         if (blip_ && native<BOOL>(N::BlipValid, blip_)) native<void>(N::RemoveBlip, blip_);
         blip_ = 0;
     }
 
     void clearActor() {
+        clearMount();
         removeBlip();
         if (valid(actor_) && !native<BOOL>(N::IsPlayer, actor_))
             native<void>(N::DestroyActor, actor_);
@@ -510,32 +647,60 @@ private:
     }
 
     Actor actor_{};
+    Actor mountActor_{};
     Blip blip_{};
     Layout layout_{};
     i16 model_{-1}, variation_{-1}, pendingModel_{-1};
+    i16 mountModel_{-1}, pendingMountModel_{-1};
     i16 reported_{-1};  // last ped whose clamped variation was logged
     i16 weapon_{NoWeapon};
     bool alternate_{}, aiming_{}, gold_{}, moving_{}, standing_{}, crouched_{}, drawn_{};
     float lastHeading_{NAN};
+    float mountHeading_{NAN};
     u64 requestAt_{}, retry_{}, nextAim_{}, nextEquip_{}, nextMove_{}, nextPosture_{}, nextDraw_{};
+    u64 mountRequestAt_{}, mountRetry_{}, nextMountMove_{}, nextMountAttach_{};
     u64 respawnAt_{}, nextDiag_{}, nextSnapLog_{};
     u16 attachmentRevision_{};
-    bool attachmentKnown_{};
+    u16 mountAttachmentRevision_{};
+    bool attachmentKnown_{}, attached_{}, mountMoving_{}, mountStanding_{};
     u16 lastRemoteHealth_{1000};
 };
-std::optional<Sample> capture(Actor actor, Mode mode) {
+std::optional<Pose> capturePose(Actor actor, Entity id) {
     if (!actor || !valid(actor)) return {};
-    Sample sample{};
+    Pose pose{};
     const auto p = position(actor);
-    if (!finite(p) || !quantizePosition({p.x, p.y, p.z}, sample.pose.cell, sample.pose.positionCm))
-        return {};
+    if (!finite(p) || !quantizePosition({p.x, p.y, p.z}, pose.cell, pose.positionCm)) return {};
     const auto heading = native<float>(N::Heading, actor);
     if (!std::isfinite(heading)) return {};
     const auto half = std::remainder(heading, 360.f) * Rad * 0.5f;
-    const auto q = packRotation({0.f, std::sin(half), 0.f, std::cos(half)});
-    if (!q) return {};
-    sample.pose.rotation = *q;
-    sample.pose.id = mode == Mode::Host ? 1 : 2;
+    const auto rotation = packRotation({0.f, std::sin(half), 0.f, std::cos(half)});
+    if (!rotation) return {};
+    pose.id = id;
+    pose.rotation = *rotation;
+    const auto velocity = readVector(N::Velocity, actor);
+    if (finite(velocity)) {
+        const auto cmPerSecond = [](float v) { return static_cast<i16>(
+            std::lround(std::clamp(v * 100.f, -32767.f, 32767.f))); };
+        pose.velocityCms = {cmPerSecond(velocity.x), cmPerSecond(velocity.y),
+                            cmPerSecond(velocity.z)};
+    }
+    return pose;
+}
+
+struct LocalAttachment {
+    Actor mount{};
+    i16 model{NoMount};
+    u16 revision{};
+    bool mounted{};
+};
+
+std::optional<Sample> capture(Actor actor, Mode mode, LocalAttachment& attachment) {
+    if (!actor || !valid(actor)) return {};
+    const auto entity = mode == Mode::Host ? 1u : 2u;
+    const auto pose = capturePose(actor, entity);
+    if (!pose) return {};
+    Sample sample{};
+    sample.pose = *pose;
     // Ped variation sync: the exact model and variation the peer is playing is
     // on the wire, so the replica is not limited to the picker's short list.
     sample.model = static_cast<i16>(native<int>(N::ActorEnum, actor));
@@ -544,14 +709,31 @@ std::optional<Sample> capture(Actor actor, Mode mode) {
     if (native<BOOL>(N::IsCrouching, actor)) sample.activity |= Crouched;
     if (native<BOOL>(N::IsWeaponDrawn, actor)) sample.activity |= Drawn;
 
-    const auto velocity = readVector(N::Velocity, actor);
-    if (finite(velocity)) {
-        const auto cmPerSecond = [](float v) { return static_cast<i16>(
-            std::lround(std::clamp(v * 100.f, -32767.f, 32767.f))); };
-        sample.pose.velocityCms = {cmPerSecond(velocity.x), cmPerSecond(velocity.y),
-                                   cmPerSecond(velocity.z)};
-        const auto planar = std::hypot(velocity.x, velocity.z);
-        if (planar > 3.8f) sample.activity |= Sprinting;
+    const auto planar = std::hypot(sample.pose.velocityCms[0], sample.pose.velocityCms[2]) * 0.01f;
+    if (planar > 3.8f) sample.activity |= Sprinting;
+
+    if (native<BOOL>(N::IsRiding, actor)) {
+        const auto mount = native<Actor>(N::GetActorsHorse, actor);
+        if (!valid(mount)) return {};
+        const auto mountModel = static_cast<i16>(native<int>(N::ActorEnum, mount));
+        if (!knownModel(mountModel)) return {};
+        if (!attachment.mounted || attachment.mount != mount || attachment.model != mountModel) {
+            if (++attachment.revision == 0) ++attachment.revision;
+        }
+        attachment.mounted = true;
+        attachment.mount = mount;
+        attachment.model = mountModel;
+        const auto mountPose = capturePose(mount, entity);
+        if (!mountPose) return {};
+        sample.activity |= Mounted;
+        sample.mountModel = mountModel;
+        sample.pose.attachmentRevision = attachment.revision;
+        sample.mountPose = *mountPose;
+        sample.mountPose.attachmentRevision = attachment.revision;
+    } else {
+        attachment.mounted = false;
+        attachment.mount = 0;
+        attachment.model = NoMount;
     }
     const auto weapon = native<int>(N::WeaponInHand, actor);
     if (weapon >= 0 && weapon <= 37 && knownWeapon(static_cast<i16>(weapon))) {
@@ -648,7 +830,7 @@ public:
 
         syncHealth(local, now);
         network_.poll(now, local && !cutscene && network_.mode() != Mode::Offline
-            ? capture(local, network_.mode()) : std::nullopt);
+            ? capture(local, network_.mode(), attachment_) : std::nullopt);
         ingest();
         for (const auto& event : network_.takeEvents()) handleEvent(event, local, now);
         applyPendingDamage(local);
@@ -666,7 +848,7 @@ private:
             feedback_ = "Resume gameplay to change character.";
             return;
         }
-        if (native<BOOL>(N::IsMounted, local)) {
+        if (native<BOOL>(N::IsRiding, local)) {
             feedback_ = "Dismount before changing character.";
             return;
         }
@@ -764,6 +946,7 @@ private:
         }
         replica_.reset();
         history_ = {};
+        mountHistory_ = {};
         serial_.reset();
         lastConnected_ = false;
         generation_ = network_.generation();
@@ -855,6 +1038,7 @@ private:
         if (generation_ != network_.generation()) {
             replica_.reset();
             history_ = {};
+            mountHistory_ = {};
             serial_.reset();
             remoteHealth_.reset();
             remoteHealthPending_ = false;
@@ -873,10 +1057,17 @@ private:
             const auto& sample = received.sample;
             if (remoteModel_ != sample.model) {
                 history_ = {};
+                mountHistory_ = {};
                 remoteModel_ = sample.model;
             }
             remoteVariation_ = sample.variation;
-            if (history_.push(sample.tick, sample.pose)) serial_ = sample.tick;
+            if (history_.push(sample.tick, sample.pose)) {
+                serial_ = sample.tick;
+                if (sample.activity & Mounted)
+                    mountHistory_.push(sample.tick, sample.mountPose, sample.mountModel);
+                else
+                    mountHistory_.clear();
+            }
         }
     }
 
@@ -889,12 +1080,22 @@ private:
         // Render on the peer's own tick with a playout delay, instead of on
         // "time since the last packet arrived" - arrival jitter was what the
         // old 3 m snap threshold existed to hide.
-        const auto pose = history_.sample(network_.playoutTick(now),
-                                          network_.playoutFraction(now),
-                                          static_cast<float>(StateSendIntervalMs) / 1000.f);
+        const auto tick = network_.playoutTick(now);
+        const auto fraction = network_.playoutFraction(now);
+        const auto step = static_cast<float>(StateSendIntervalMs) / 1000.f;
+        const auto pose = history_.sample(tick, fraction, step);
         if (!pose) return;
+        std::optional<RenderPose> mountPose;
+        if (pose->attachmentRevision) {
+            mountPose = mountHistory_.sample(tick, fraction, step);
+            if (!mountPose) return;
+        }
         const auto tag = state->pose.flags & TestPartner ? "Test partner" : "Player 2";
-        replica_.update(now, *pose, *state, local, position(local), network_, tag, log_);
+        auto renderedState = *state;
+        if (pose->attachmentRevision) renderedState.activity |= Mounted;
+        else renderedState.activity &= static_cast<u16>(~Mounted);
+        replica_.update(now, *pose, mountPose ? &*mountPose : nullptr, renderedState,
+                        local, position(local), network_, tag, log_);
         if (remoteHealthPending_ && replica_.actor())
             remoteHealthPending_ = !replica_.applyHealth(*remoteHealth_);
         nameTag(replica_.actor(), tag);
@@ -952,6 +1153,8 @@ private:
     UdpSession network_;
     Replica replica_;
     MotionHistory history_;
+    MotionHistory mountHistory_;
+    LocalAttachment attachment_;
     std::optional<u32> serial_;
     Actor lastLocal_{};
     u64 requestedAt_{};
