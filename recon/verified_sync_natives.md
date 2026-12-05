@@ -34,6 +34,18 @@ Sources:
 - Decompiled PC scripts at commit
   [`ef4da4f45c6594da0d325237baa569e9d1b22f23`](https://github.com/Red-Mods/RDR2-Decompiled-Scripts/tree/ef4da4f45c6594da0d325237baa569e9d1b22f23/pc_scripts).
 
+## Pause state
+
+| Native | Hash | Local registration VA | Declared signature |
+|---|---:|---:|---|
+| `UNPAUSE_GAME` | `0x0BF2CD82` | `0x1402012D1` | `void()` |
+| `IS_GAME_PAUSED` | `0x57246C02` | `0x1402012E7` | `BOOL()` |
+
+Both hashes were confirmed in the local build's registration initializers;
+`UNPAUSE_GAME()` is also declared in the bundled SDK and NativeDB with no
+arguments. The co-op loop calls it only while networking is enabled and the
+game reports paused, leaving offline pause behavior unchanged.
+
 ## Doors
 
 All rows below are present in the local executable's native registration

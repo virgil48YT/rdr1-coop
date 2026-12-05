@@ -72,7 +72,8 @@ constexpr UINT64 GiveWeapon = 0x6AA0EAF2, PutWeaponInHand = 0x8F4B473D, RemoveWe
 constexpr UINT64 IsGold = 0x6DBD1DDB, SetGold = 0xAE44869D;
 constexpr UINT64 AddBlip = 0xEFB9362F, BlipValid = 0xDCC10BA9, RemoveBlip = 0xD8C3C1CD;
 constexpr UINT64 BlipName = 0xDC249B12, Project = 0xBB3CDF72;
-constexpr UINT64 IsPaused = 0x57246C02, CutscenePlaying = 0xA61FA36B;
+constexpr UINT64 IsPaused = 0x57246C02, UnpauseGame = 0x0BF2CD82;
+constexpr UINT64 CutscenePlaying = 0xA61FA36B;
 constexpr UINT64 IsRiding = 0xA6BBE769, GetActorsHorse = 0x8DDE894F;
 constexpr UINT64 ActorMountActor = 0xC28242F4, ActorDismountNow = 0x0666B436;
 constexpr UINT64 IsCrouching = 0xF6BF4242, IsWeaponDrawn = 0xAB5FB5AC, IsDead = 0x0D798FFE;
@@ -1476,7 +1477,12 @@ public:
     void frame(std::span<const DWORD> keys, u64 now) {
         const Actor local = playerActor();
         const bool cutscene = local && native<BOOL>(N::CutscenePlaying);
-        const bool canPlay = local && !cutscene && !native<BOOL>(N::IsPaused);
+        bool paused = native<BOOL>(N::IsPaused) != FALSE;
+        if (paused && network_.mode() != Mode::Offline) {
+            native<void>(N::UnpauseGame);
+            paused = native<BOOL>(N::IsPaused) != FALSE;
+        }
+        const bool canPlay = local && !cutscene && !paused;
         const auto previous = active_;
         if (local) {
             active_ = characterOf(local);
