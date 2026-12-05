@@ -66,10 +66,10 @@ cmake --build build --config Release
 Output: `build/Release/RDRCoop.asi`. Copy it to `<game>/plugins/`.
 
 The Windows x64 build, UDP tests and GitHub Release are automated by
-`.github/workflows/build-release.yml` on pushes to `main` or `master`, version tags (`v*`), and
-manual dispatch. Configure repository variables `RDR_SDK_REPOSITORY` and `RDR_SDK_REF` (a full
-commit SHA) to the ScriptHookRDR SDK repository; private SDK repositories also need the
-`RDR_SDK_TOKEN` secret. Pushing a version tag publishes that tag; branch builds publish a
+`.github/workflows/build-release.yml`, which runs only when manually dispatched from Actions.
+Configure repository variables `RDR_SDK_REPOSITORY` and `RDR_SDK_REF` (a full commit SHA) to the
+ScriptHookRDR SDK repository; private SDK repositories also need the `RDR_SDK_TOKEN` secret.
+Dispatching on a version tag publishes that tag; dispatching on a branch publishes a
 `build-<short-sha>` release.
 
 The research probe is a separate project:

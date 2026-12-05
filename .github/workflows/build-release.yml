@@ -1,12 +1,6 @@
 name: Build and release
 
 on:
-  push:
-    branches:
-      - main
-      - master
-    tags:
-      - "v*"
   workflow_dispatch:
 
 permissions:
@@ -19,9 +13,14 @@ jobs:
       - name: Check out project
         uses: actions/checkout@v4
 
+      - name: Set up MSVC x64
+        uses: ilammy/msvc-dev-cmd@v1
+        with:
+          arch: x64
+
       - name: Configure x64 Release tests
         run: >-
-          cmake -S . -B build -G "Visual Studio 17 2022" -A x64
+          cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release
 
       - name: Build test targets
         run: >-
@@ -29,7 +28,7 @@ jobs:
           --target RDRCoopServer coop_udp_test coop_reference
 
       - name: Run UDP test executable
-        run: .\build\Release\coop_udp_test.exe
+        run: .\build\coop_udp_test.exe
 
       - name: Run CTest suite
         run: ctest --test-dir build -C Release --output-on-failure
@@ -84,7 +83,7 @@ jobs:
 
       - name: Configure x64 Release plugin
         run: >-
-          cmake -S . -B build -G "Visual Studio 17 2022" -A x64
+          cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release
           -DRDR_SDK:PATH="${{ steps.sdk.outputs.path }}"
 
       - name: Build co-op plugin
@@ -97,8 +96,8 @@ jobs:
         shell: pwsh
         run: |
           New-Item -ItemType Directory -Force -Path dist | Out-Null
-          Copy-Item build/Release/RDRCoop.asi dist/
-          Copy-Item build/Release/RDRCoopServer.exe dist/
+          Copy-Item build/RDRCoop.asi dist/
+          Copy-Item build/RDRCoopServer.exe dist/
 
       - name: Upload build artifact
         uses: actions/upload-artifact@v4
