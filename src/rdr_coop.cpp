@@ -1,0 +1,819 @@
+#define WIN32_LEAN_AND_MEAN
+#define NOMINMAX
+#include <main.h>
+#include <types.h>
+#include <enums.h>
+
+#include "coop_live.hpp"
+#include "rdr_native_vector.hpp"
+#include <chrono>
+#include <cstdio>
+#include <cstring>
+#include <filesystem>
+#include <numbers>
+#include <mutex>
+#include <string>
+#include <type_traits>
+#include <string_view>
+#include <vector>
+#include <winver.h>
+
+namespace {
+using namespace coop;
+using namespace coop::live;
+using Clock = std::chrono::steady_clock;
+constexpr float Rad = std::numbers::pi_v<float> / 180.f;
+constexpr int FriendBlip = 325;
+constexpr float HudTitleSize = 0.032f;
+constexpr float HudBodySize = 0.022f;
+constexpr float NameTagSize = 0.024f;
+constexpr auto TickInterval = std::chrono::microseconds(33333);
+constexpr u64 StreamTimeout = 4000;
+
+template<class Result, class... Arg>
+Result native(UINT64 hash, Arg... args) {
+    static_assert((std::is_trivially_copyable_v<Arg> && ...));
+    static_assert(((sizeof(Arg) <= sizeof(UINT64)) && ...));
+    nativeInit(hash);
+    const auto push = [](auto arg) {
+        UINT64 slot{};
+        std::memcpy(&slot, &arg, sizeof(arg));
+        nativePush64(slot);
+    };
+    (push(args), ...);
+    const auto* result = nativeCall();
+    if constexpr (!std::is_void_v<Result>) {
+        static_assert(std::is_trivially_copyable_v<Result> && sizeof(Result) <= sizeof(UINT64));
+        Result value{};
+        if (result) std::memcpy(&value, result, sizeof(value));
+        return value;
+    }
+}
+
+namespace N {
+constexpr UINT64 PlayerActor = 0xE8CFDD53;
+constexpr UINT64 ActorValid = 0xBA6C3E92, IsPlayer = 0xB27E91E7;
+constexpr UINT64 ActorEnum = 0x0B28E9EC, ActorEnumName = 0x990614C1;
+constexpr UINT64 ActorVariation = 0xB54567B9, SetVariation = 0x7AB17813;
+constexpr UINT64 SwitchPlayer = 0x95FBA0B0, RequestActor = 0xB0A79FEE, ActorLoaded = 0x7DF72579;
+constexpr UINT64 CreateLayout = 0x6CA53214, CreateActor = 0x8D67F397, DestroyActor = 0x8BD21869;
+constexpr UINT64 DestroyLayout = 0xC1756F39, ObjectValid = 0xD7E7187B;
+constexpr UINT64 Position = 0x99BD9D6F, Velocity = 0xAD6AF65C, Heading = 0x42DE39F0;
+constexpr UINT64 SetHeading = 0xECE8520B, Teleport = 0x2D54B916;
+constexpr UINT64 IsFrozen = 0x9C12BD5A, SetFrozen = 0x13E6B5EE;
+constexpr UINT64 Invulnerable = 0xE38EF526, AllowBump = 0xC52B5F18;
+constexpr UINT64 GroundIntersection = 0x6AD8EEAF, SetDrawActor = 0xE6644CE5;
+constexpr UINT64 Camera = 0x6B7677BF, CameraDirection = 0xBBD1078A, CameraPosition = 0x4A65F0B7;
+constexpr UINT64 UsingMouse = 0xFB46B5D6, RightMouse = 0x5598C970;
+constexpr UINT64 PadIndex = 0x524F6981, ButtonDown = 0xC3297B50;
+constexpr UINT64 AimAt = 0xAD3729AD, ClearTask = 0x16876A25, MoveTo = 0x8C574832;
+constexpr UINT64 WeaponInHand = 0xA4B2016D, HasWeapon = 0x0D47CFBD;
+constexpr UINT64 GiveWeapon = 0x6AA0EAF2, PutWeaponInHand = 0x8F4B473D, RemoveWeapon = 0xCB017277;
+constexpr UINT64 IsGold = 0x6DBD1DDB, SetGold = 0xAE44869D;
+constexpr UINT64 AddBlip = 0xEFB9362F, BlipValid = 0xDCC10BA9, RemoveBlip = 0xD8C3C1CD;
+constexpr UINT64 BlipName = 0xDC249B12, Project = 0xBB3CDF72;
+constexpr UINT64 IsPaused = 0x57246C02, CutscenePlaying = 0xA61FA36B, IsMounted = 0xA3AB3708;
+}
+
+bool valid(Actor actor) { return actor && native<BOOL>(N::ActorValid, actor); }
+Actor playerActor() {
+    // On this PC build the handler reads the local story controller directly.
+    // GET_LOCAL_SLOT looks for a network slot, which is absent in Story Mode.
+    const auto actor = native<Actor>(N::PlayerActor);
+    return valid(actor) ? actor : 0;
+}
+
+Vector3 readVector(UINT64 method, int handle) {
+    NativeVector buffer;
+    native<void>(method, handle, buffer.data());
+    return buffer.result();
+}
+
+Vector3 position(Actor actor) { return readVector(N::Position, actor); }
+
+bool finite(Vector3 v) {
+    return std::isfinite(v.x) && std::isfinite(v.y) && std::isfinite(v.z);
+}
+
+float distanceSquared(Vector3 a, Vector3 b) {
+    const auto x = a.x - b.x, y = a.y - b.y, z = a.z - b.z;
+    return x*x + y*y + z*z;
+}
+
+Vector3 patrolGround(Vector3 target, float nearbyHeight) {
+    // The target build takes a position, a ray length, and two vector outputs.
+    // Start near the actor's current level so roofs above it cannot win the ray.
+    NativeVector start({target.x, nearbyHeight + 0.6f, target.z});
+    NativeVector hit, normal;
+    if (native<BOOL>(N::GroundIntersection, start.data(), 2.4f, hit.data(), normal.data())) {
+        const auto ground = hit.result();
+        if (finite(ground) && std::abs(ground.y - nearbyHeight) <= 1.4f)
+            target.y = ground.y + 0.04f;
+    }
+    return target;
+}
+
+int outfit(Actor actor, int model) {
+    const auto value = native<int>(N::ActorVariation, actor);
+    return model != 0 && model != 1 && value < 0 ? 0 : value;
+}
+
+u16 characterOf(Actor actor) {
+    if (!actor) return NoCharacter;
+    const auto model = native<int>(N::ActorEnum, actor);
+    const auto variation = outfit(actor, model);
+    for (u16 i = 0; i < Characters.size(); ++i)
+        if (Characters[i].model == model && Characters[i].outfit == variation) return i;
+    return NoCharacter;
+}
+
+const char* characterName(u16 id) {
+    return id < Characters.size() ? Characters[id].name : "Unlisted outfit";
+}
+
+template<class... Args>
+void log(const std::filesystem::path& path, const char* format, Args... args) {
+    FILE* file{};
+    if (_wfopen_s(&file, path.c_str(), L"ab") != 0 || !file) return;
+    char line[512]{};
+    const int count = sprintf_s(line, format, args...);
+    if (count > 0) {
+        char entry[600]{};
+        const int length = sprintf_s(entry, "[%lu] %s\r\n", GetCurrentProcessId(), line);
+        if (length > 0) fwrite(entry, 1, static_cast<std::size_t>(length), file);
+    }
+    fclose(file);
+}
+
+bool correctBuild(const std::filesystem::path& image) {
+    DWORD ignored{};
+    const auto size = GetFileVersionInfoSizeW(image.c_str(), &ignored);
+    if (!size) return false;
+    std::vector<std::byte> bytes(size);
+    if (!GetFileVersionInfoW(image.c_str(), 0, size, bytes.data())) return false;
+    void* value{};
+    UINT length{};
+    if (!VerQueryValueW(bytes.data(), L"\\", &value, &length) ||
+        length < sizeof(VS_FIXEDFILEINFO)) return false;
+    const auto& version = *static_cast<const VS_FIXEDFILEINFO*>(value);
+    // The full build in the string resource exceeds the fixed field width.
+    if (version.dwSignature != 0xFEEF04BD || version.dwFileVersionMS != 0x00010000 ||
+        version.dwFileVersionLS != ((42u << 16) | (TargetBuild & 0xffffu))) return false;
+    struct Translation { WORD language, codePage; };
+    if (!VerQueryValueW(bytes.data(), L"\\VarFileInfo\\Translation", &value, &length)) return false;
+    const auto* translations = static_cast<const Translation*>(value);
+    const auto count = length / sizeof(Translation);
+    for (std::size_t i = 0; i < count; ++i) {
+        wchar_t query[64]{};
+        swprintf_s(query, L"\\StringFileInfo\\%04x%04x\\FileVersion",
+                   translations[i].language, translations[i].codePage);
+        constexpr std::wstring_view expected = L"1.0.42.49788435";
+        if (!VerQueryValueW(bytes.data(), query, &value, &length) || length < expected.size() + 1)
+            continue;
+        const auto* text = static_cast<const wchar_t*>(value);
+        if (std::wstring_view(text, expected.size()) == expected && text[expected.size()] == L'\0')
+            return true;
+    }
+    return false;
+}
+
+class Replica {
+public:
+    Actor actor() const { return actor_; }
+    void reset() {
+        clearActor();
+        if (layout_ && native<BOOL>(N::ObjectValid, layout_)) native<void>(N::DestroyLayout, layout_);
+        layout_ = 0;
+        pending_ = NoCharacter;
+        retry_ = requestAt_ = 0;
+    }
+
+    void update(u64 now, const RenderPose& pose, const Sample& state, Actor local,
+                Vector3 localPos, const char* tag, const std::filesystem::path& path) {
+        Vector3 dst{pose.position[0], pose.position[1], pose.position[2]};
+        if (!finite(dst) || distanceSquared(dst, localPos) > 160.f * 160.f) {
+            if (actor_ || layout_) reset();
+            return;
+        }
+        if (actor_ && (!valid(actor_) || actor_ == local || native<BOOL>(N::IsPlayer, actor_))) {
+            log(path, "Replica actor %d went stale (valid %d, local %d); respawning in 600 ms", actor_,
+                valid(actor_) ? 1 : 0, local);
+            removeBlip();
+            actor_ = 0;
+            current_ = NoCharacter;
+            respawnAt_ = now + 600;
+        }
+        const float heading = 2.f * std::atan2(pose.rotation[1], pose.rotation[3]) / Rad;
+        const bool solo = (pose.flags & TestPartner) != 0;
+        // Without this the spawn path re-runs on the next frame and every
+        // attempt leaks a handle before the previous one is destroyed.
+        if (!actor_ && now < respawnAt_) return;
+        if (!actor_ || current_ != state.character) {
+            if (solo) dst = patrolGround(dst, localPos.y);
+            if (!load(now, state.character, dst, heading, local, tag, path)) return;
+        }
+        if (now >= nextDiag_) {
+            nextDiag_ = now + 5000;
+            const auto here = position(actor_);
+            log(path, "replica handle %d current %u valid %d model %d outfit %d distance %.1f",
+                actor_, static_cast<unsigned>(current_), valid(actor_) ? 1 : 0,
+                native<int>(N::ActorEnum, actor_), native<int>(N::ActorVariation, actor_),
+                finite(here) ? std::sqrt(distanceSquared(here, localPos)) : -1.f);
+        }
+        const auto actual = position(actor_);
+        if (solo) {
+            updateWeapon(now, NoWeapon, false);
+            if (finite(actual) && now >= nextMove_) {
+                nextMove_ = now + 450;
+                dst = patrolGround(dst, actual.y);
+                const auto horizontal = std::hypot(actual.x - dst.x, actual.z - dst.z);
+                if (horizontal > 0.38f) {
+                    NativeVector destination(dst);
+                    native<void>(N::MoveTo, actor_, destination.data(), 1);
+                    moving_ = true;
+                } else if (moving_) {
+                    native<void>(N::ClearTask, actor_);
+                    moving_ = false;
+                }
+            }
+            return;
+        }
+        const bool aims = (pose.flags & Aiming) && state.weapon >= 0;
+        const bool frozen = (pose.flags & Frozen) != 0;
+        const auto& velocity = state.pose.velocityCms;
+        const float vx = velocity[0] * 0.01f, vz = velocity[2] * 0.01f;
+        const float speed = std::hypot(vx, vz);
+        const bool moves = speed > 0.30f && !frozen && !aims;
+        // Teleport is a discontinuity primitive, not a correction primitive.
+        // Correcting at 0.52 m (moving) / 0.035 m (idle) snapped on almost
+        // every interpolated frame, which is the constant teleporting the
+        // playtest showed. Only real gaps snap; small error is left to the
+        // gait-driven MoveTo below (or to the next interpolated sample).
+        constexpr float SnapDistance = 3.0f;
+        constexpr float DriftDistance = 0.45f;
+        const float errorSquared = finite(actual) ? distanceSquared(actual, dst) : 1e9f;
+        const bool snapped = errorSquared > SnapDistance * SnapDistance;
+        if (snapped) {
+            NativeVector destination(dst);
+            native<void>(N::Teleport, actor_, destination.data(), FALSE, FALSE, FALSE);
+            if (now >= nextSnapLog_) {
+                nextSnapLog_ = now + 3000;
+                log(path, "replica snapped %.1f m (moves %d, speed %.2f)", std::sqrt(errorSquared),
+                    moves ? 1 : 0, speed);
+            }
+        }
+        if ((moving_ && !moves) || (aiming_ && !aims))
+            native<void>(N::ClearTask, actor_);
+        if (moves && (!moving_ || now >= nextMove_)) {
+            NativeVector destination({dst.x + vx * 0.26f, dst.y, dst.z + vz * 0.26f});
+            const int gait = speed > 3.8f ? 3 : speed > 1.65f ? 2 : 1;
+            native<void>(N::MoveTo, actor_, destination.data(), gait);
+            nextMove_ = now + 140;
+        } else if (!snapped && !moves && !aims && now >= nextMove_ &&
+                   errorSquared > DriftDistance * DriftDistance) {
+            // Close a standing gap by walking the last metre instead of snapping.
+            NativeVector destination(dst);
+            native<void>(N::MoveTo, actor_, destination.data(), 1);
+            nextMove_ = now + 200;
+        }
+        moving_ = moves;
+
+        if (!std::isfinite(lastHeading_) ||
+            std::abs(std::remainder(heading - lastHeading_, 360.f)) > 0.5f) {
+            native<void>(N::SetHeading, actor_, heading, FALSE);
+            lastHeading_ = heading;
+        }
+
+        if ((native<BOOL>(N::IsFrozen, actor_) != FALSE) != frozen)
+            native<void>(N::SetFrozen, actor_, BOOL(frozen));
+
+        updateWeapon(now, state.weapon, (state.pose.flags & GoldWeapon) != 0);
+        const bool aiming = (pose.flags & Aiming) && weapon_ >= 0;
+        if (aiming && now >= nextAim_) {
+            nextAim_ = now + 83;
+            const auto pitch = pose.aimPitch * Rad;
+            const auto yaw = pose.aimYaw * Rad;
+            NativeVector target({dst.x + std::cos(yaw) * std::cos(pitch) * 25.f,
+                           dst.y + 1.45f + std::sin(pitch) * 25.f,
+                           dst.z + std::sin(yaw) * std::cos(pitch) * 25.f});
+            native<void>(N::AimAt, actor_, target.data(), 0.22f);
+        }
+        aiming_ = aiming;
+    }
+
+private:
+    void removeBlip() {
+        if (blip_ && native<BOOL>(N::BlipValid, blip_)) native<void>(N::RemoveBlip, blip_);
+        blip_ = 0;
+    }
+
+    void clearActor() {
+        removeBlip();
+        if (valid(actor_) && !native<BOOL>(N::IsPlayer, actor_))
+            native<void>(N::DestroyActor, actor_);
+        actor_ = 0;
+        current_ = NoCharacter;
+        weapon_ = NoWeapon;
+        aiming_ = gold_ = moving_ = false;
+        nextAim_ = nextEquip_ = nextMove_ = 0;
+        lastHeading_ = NAN;
+    }
+
+    bool load(u64 now, u16 index, Vector3 dst, float heading, Actor local, const char* tag,
+              const std::filesystem::path& path) {
+        const auto& choice = Characters[index];
+        if (index != pending_) {
+            pending_ = index;
+            requestAt_ = now;
+            retry_ = 0;
+            native<void>(N::RequestActor, choice.model, TRUE, FALSE);
+            log(path, "Requested remote %s (%d / %d)", choice.name, choice.model, choice.outfit);
+        }
+        if (now < retry_) return false;
+        if (!native<BOOL>(N::ActorLoaded, choice.model, 0)) {
+            if (now - requestAt_ >= StreamTimeout) {
+                log(path, "Remote model streaming timeout for %s", choice.name);
+                requestAt_ = now;
+                retry_ = now + 1000;
+                native<void>(N::RequestActor, choice.model, TRUE, FALSE);
+            }
+            return false;
+        }
+
+        if (!layout_ || !native<BOOL>(N::ObjectValid, layout_)) {
+            layout_ = native<Layout>(N::CreateLayout, "RDRCoopReplicaLayout");
+            if (!layout_) {
+                retry_ = now + 1000;
+                log(path, "CREATE_LAYOUT returned zero");
+                return false;
+            }
+        }
+        const char* name = actor_ && alternate_ ? "RDRCoopRemoteA" : "RDRCoopRemoteB";
+        const auto spawned = native<Actor>(N::CreateActor, layout_, name, choice.model,
+                                           Vector2{dst.x, dst.y}, dst.z, Vector2{0, heading}, 0.f);
+        if (!valid(spawned) || spawned == local || native<BOOL>(N::IsPlayer, spawned)) {
+            retry_ = now + 1000;
+            log(path, "Remote spawn rejected for %s. Handle %d", choice.name, spawned);
+            return false;
+        }
+        // Variation is best effort. Destroying the actor and retrying because
+        // the outfit did not read back exactly turned into an endless
+        // spawn/destroy loop for outfits this build cannot express (John
+        // Marston reads back model 172). Keep the actor and report once.
+        if (outfit(spawned, choice.model) != choice.outfit)
+            native<void>(N::SetVariation, spawned, choice.outfit);
+        const int actualModel = native<int>(N::ActorEnum, spawned);
+        const int actualOutfit = outfit(spawned, choice.model);
+        if ((actualModel != choice.model || actualOutfit != choice.outfit) && reported_ != index) {
+            reported_ = index;
+            log(path, "Remote %s clamped to model %d outfit %d (asked %d / %d); keeping actor",
+                choice.name, actualModel, actualOutfit, choice.model, choice.outfit);
+        }
+        clearActor();
+        actor_ = spawned;
+        current_ = index;
+        alternate_ = !alternate_;
+        native<void>(N::Invulnerable, actor_, TRUE);
+        native<void>(N::AllowBump, actor_, FALSE);
+        native<void>(N::SetDrawActor, actor_, TRUE);
+        native<void>(N::SetHeading, actor_, heading, FALSE);
+        blip_ = native<Blip>(N::AddBlip, actor_, FriendBlip, 0.9f, 2, 0);
+        if (blip_ && native<BOOL>(N::BlipValid, blip_)) native<void>(N::BlipName, blip_, tag);
+        respawnAt_ = 0;
+        nextDiag_ = now + 5000;
+        log(path, "Spawned %s (%d / %d) as handle %d, blip %d", choice.name,
+            choice.model, choice.outfit, actor_, blip_);
+        return true;
+    }
+
+    void updateWeapon(u64 now, i16 weapon, bool gold) {
+        if (now < nextEquip_) return;
+        nextEquip_ = now + 133;
+        if (weapon != weapon_) {
+            if (weapon_ >= 0) native<void>(N::RemoveWeapon, actor_, int(weapon_));
+            weapon_ = weapon;
+            gold_ = !gold;
+        }
+        if (weapon < 0) {
+            const int held = native<int>(N::WeaponInHand, actor_);
+            if (held >= 0 && held <= 37) native<void>(N::RemoveWeapon, actor_, held);
+            return;
+        }
+        if (!native<BOOL>(N::HasWeapon, actor_, int(weapon)))
+            native<void>(N::GiveWeapon, actor_, int(weapon), 1.0f, FALSE, 0);
+        if (native<int>(N::WeaponInHand, actor_) != weapon)
+            native<void>(N::PutWeaponInHand, actor_, int(weapon), 0);
+        if (gold != gold_) {
+            native<void>(N::SetGold, actor_, int(weapon), BOOL(gold));
+            gold_ = gold;
+        }
+    }
+
+    Actor actor_{};
+    Blip blip_{};
+    Layout layout_{};
+    u16 current_{NoCharacter}, pending_{NoCharacter};
+    u16 reported_{NoCharacter};  // last character whose clamped variation was logged
+    i16 weapon_{NoWeapon};
+    bool alternate_{}, aiming_{}, gold_{}, moving_{};
+    float lastHeading_{NAN};
+    u64 requestAt_{}, retry_{}, nextAim_{}, nextEquip_{}, nextMove_{};
+    u64 respawnAt_{}, nextDiag_{}, nextSnapLog_{};
+};
+std::optional<Sample> capture(Actor actor, Mode mode, u16 chosen) {
+    if (!actor || chosen == NoCharacter) return {};
+    Sample sample{};
+    const auto p = position(actor);
+    if (!finite(p) || !quantizePosition({p.x, p.y, p.z}, sample.pose.cell, sample.pose.positionCm))
+        return {};
+    const auto heading = native<float>(N::Heading, actor);
+    if (!std::isfinite(heading)) return {};
+    const auto half = std::remainder(heading, 360.f) * Rad * 0.5f;
+    const auto q = packRotation({0.f, std::sin(half), 0.f, std::cos(half)});
+    if (!q) return {};
+    sample.pose.rotation = *q;
+    sample.pose.id = mode == Mode::Host ? 1 : 2;
+    sample.character = chosen;
+
+    const auto velocity = readVector(N::Velocity, actor);
+    if (finite(velocity)) {
+        const auto cmPerSecond = [](float v) { return static_cast<i16>(
+            std::lround(std::clamp(v * 100.f, -32767.f, 32767.f))); };
+        sample.pose.velocityCms = {cmPerSecond(velocity.x), cmPerSecond(velocity.y),
+                                   cmPerSecond(velocity.z)};
+    }
+    const auto weapon = native<int>(N::WeaponInHand, actor);
+    if (weapon >= 0 && weapon <= 37 && knownWeapon(static_cast<i16>(weapon))) {
+        sample.weapon = static_cast<i16>(weapon);
+        if (native<BOOL>(N::IsGold, actor, weapon)) sample.pose.flags |= GoldWeapon;
+    }
+    if (native<BOOL>(N::IsFrozen, actor)) sample.pose.flags |= Frozen;
+    const auto camera = native<Cam>(N::Camera);
+    const auto mouse = native<BOOL>(N::UsingMouse);
+    const auto pad = mouse ? -1 : native<int>(N::PadIndex, actor);
+    if ((mouse && native<BOOL>(N::RightMouse)) ||
+        (pad >= 0 && native<BOOL>(N::ButtonDown, pad, 0, 0, 0))) sample.pose.flags |= Aiming;
+    if (camera) {
+        const auto direction = readVector(N::CameraDirection, camera);
+        if (finite(direction)) {
+            const auto pitch = std::atan2(direction.y, std::hypot(direction.x, direction.z)) / Rad;
+            const auto yaw = std::atan2(direction.z, direction.x) / Rad;
+            sample.pose.aimYaw = static_cast<i16>(std::lround(std::clamp(yaw, -180.f, 180.f) * 100.f));
+            sample.pose.aimPitch = static_cast<i16>(std::lround(std::clamp(pitch, -90.f, 90.f) * 100.f));
+        }
+    }
+    return sample;
+}
+
+void nameTag(Actor actor, const char* text) {
+    if (!valid(actor)) return;
+    auto head = position(actor);
+    head.y += 1.95f;
+    const auto cam = native<Cam>(N::Camera);
+    if (!cam || !finite(head)) return;
+    const auto origin = readVector(N::CameraPosition, cam);
+    const auto forward = readVector(N::CameraDirection, cam);
+    const auto dot = (head.x - origin.x) * forward.x + (head.y - origin.y) * forward.y +
+                     (head.z - origin.z) * forward.z;
+    if (!std::isfinite(dot) || dot <= 0.f) return;
+    float x = NAN, y = NAN;
+    NativeVector point(head);
+    native<void>(N::Project, point.data(), &x, &y);
+    if (!std::isfinite(x) || !std::isfinite(y) || x < 0.f || x > 1.f || y < 0.025f || y > 1.f)
+        return;
+    x = std::clamp(x, 0.041f, 0.959f);
+    y = std::min(y, 0.979f);
+    drawRect(x, y, 0.078f, 0.035f, 18, 19, 21, 184, 0.12f);
+    drawText(x, y - 0.013f, text, 255, 246, 224, 255, Droid, NameTagSize, Center);
+}
+
+class Gameplay {
+public:
+    explicit Gameplay(std::filesystem::path game)
+        : log_(game / L"RDRCoop.log"), ini_((game / L"RDRCoop.ini").string()) {
+        std::array<char, 32> server{};
+        GetPrivateProfileStringA("Network", "Server", "127.0.0.1",
+                                 server.data(), static_cast<DWORD>(server.size()), ini_.c_str());
+        server_ = validSessionAddress(server.data()) ? server.data() : "127.0.0.1";
+        log(log_, "Activated ScriptHook callback on target build %lu",
+            static_cast<unsigned long>(TargetBuild));
+    }
+
+    void frame(std::span<const DWORD> keys, Clock::time_point time, u64 now) {
+        const Actor local = playerActor();
+        const bool cutscene = local && native<BOOL>(N::CutscenePlaying);
+        const bool canPlay = local && !cutscene && !native<BOOL>(N::IsPaused);
+        const auto previous = active_;
+        if (local) {
+            active_ = characterOf(local);
+        } else {
+            active_ = NoCharacter;
+            requested_ = NoCharacter;
+            if (replica_.actor()) replica_.reset();
+        }
+        if (local != lastLocal_ || active_ != previous) {
+            lastLocal_ = local;
+            if (local) {
+                const auto model = native<int>(N::ActorEnum, local);
+                log(log_, "Local story actor %d, model %d, outfit %d", local, model, outfit(local, model));
+                feedback_.clear();
+            }
+        }
+        for (auto key : keys) handleKey(key, local, canPlay, now);
+        if (canPlay) applySelection(local, now);
+
+        if (time >= nextTick_) {
+            nextTick_ += TickInterval;
+            if (nextTick_ <= time) nextTick_ = time + TickInterval;
+            network_.poll(now, local && !cutscene && network_.mode() != Mode::Offline
+                ? capture(local, network_.mode(), active_) : std::nullopt);
+            ingest();
+        }
+        if (canPlay) render(local, now);
+        if (hud_) overlay(local, now);
+    }
+
+private:
+    void cycle(Actor local, bool canPlay, u64 now) {
+        if (!local) {
+            feedback_ = "Waiting for your Story Mode character.";
+            return;
+        }
+        if (!canPlay) {
+            feedback_ = "Resume gameplay to change character.";
+            return;
+        }
+        if (native<BOOL>(N::IsMounted, local)) {
+            feedback_ = "Dismount before changing character.";
+            return;
+        }
+        requested_ = requested_ == NoCharacter
+            ? (active_ == NoCharacter ? 0 : (active_ + 1) % Characters.size())
+            : (requested_ + 1) % Characters.size();
+        requestedAt_ = now;
+        switched_ = false;
+        feedback_.clear();
+        const auto& choice = Characters[requested_];
+        native<void>(N::RequestActor, choice.model, TRUE, FALSE);
+        log(log_, "Selected %s (%d / %d)", choice.name, choice.model, choice.outfit);
+    }
+
+    void beginAddressEdit() {
+        row_ = 0;
+        addressDraft_ = server_;
+        replaceAddress_ = true;
+        feedback_.clear();
+    }
+
+    void editAddress(DWORD key) {
+        auto& draft = *addressDraft_;
+        if (key == VK_ESCAPE) {
+            addressDraft_.reset();
+            feedback_.clear();
+            return;
+        }
+        if (key == VK_RETURN) {
+            if (!validSessionAddress(draft.c_str())) {
+                feedback_ = "Enter a valid LAN, Radmin, or localhost IPv4 address.";
+                replaceAddress_ = true;
+                return;
+            }
+            if (draft != server_ && network_.mode() != Mode::Offline) network_.close();
+            server_ = draft;
+            WritePrivateProfileStringA("Network", "Server", server_.c_str(), ini_.c_str());
+            addressDraft_.reset();
+            feedback_.clear();
+            row_ = 1;
+            return;
+        }
+        if (key == VK_BACK) {
+            if (replaceAddress_) draft.clear();
+            else if (!draft.empty()) draft.pop_back();
+        } else {
+            char character{};
+            if (key >= '0' && key <= '9') character = static_cast<char>(key);
+            else if (key >= VK_NUMPAD0 && key <= VK_NUMPAD9)
+                character = static_cast<char>('0' + key - VK_NUMPAD0);
+            else if (key == VK_DECIMAL || key == VK_OEM_PERIOD) character = '.';
+            if (!character) return;
+            if (replaceAddress_) draft.clear();
+            if (draft.size() < 15) draft.push_back(character);
+        }
+        replaceAddress_ = false;
+        feedback_.clear();
+    }
+
+    void handleKey(DWORD key, Actor local, bool canPlay, u64 now) {
+        if (key == VK_F9) {
+            hud_ = !hud_;
+            if (!hud_ && addressDraft_) {
+                addressDraft_.reset();
+                feedback_.clear();
+            }
+            return;
+        }
+        if (key == VK_F11) { hud_ = true; beginAddressEdit(); return; }
+        if (hud_ && addressDraft_) { editAddress(key); return; }
+        if (key == VK_F12) { cycle(local, canPlay, now); return; }
+        if (!hud_) return;
+        if (key == VK_UP || key == VK_DOWN || key == VK_TAB) {
+            row_ = (row_ + (key == VK_UP ? 2 : 1)) % 3;
+        } else if (key == VK_RETURN) {
+            if (row_ == 0) beginAddressEdit();
+            else if (row_ == 1) toggleJoin();
+            else cycle(local, canPlay, now);
+        }
+    }
+
+    void toggleJoin() {
+        if (network_.mode() == Mode::Offline && !validSessionAddress(server_.c_str())) {
+            beginAddressEdit();
+            feedback_ = "Enter a localhost, LAN or Radmin IPv4 address.";
+            return;
+        }
+        feedback_.clear();
+        if (network_.mode() != Mode::Offline) network_.close();
+        else if (network_.open(Mode::Guest, server_.c_str())) {
+            log(log_, "Connecting %s:%hu", server_.c_str(), Port);
+        } else {
+            log(log_, "Winsock error %d for %s:%hu", network_.error(), server_.c_str(), Port);
+            feedback_ = "Could not open UDP socket.";
+        }
+        replica_.reset();
+        history_ = {};
+        serial_.reset();
+        lastConnected_ = false;
+        generation_ = network_.generation();
+    }
+
+    void applySelection(Actor local, u64 now) {
+        if (requested_ == NoCharacter) return;
+        const auto& choice = Characters[requested_];
+        if (active_ == requested_) {
+            log(log_, "Local selection confirmed: %s (%d / %d), handle %d",
+                choice.name, choice.model, choice.outfit, local);
+            requested_ = NoCharacter;
+        } else if (now - requestedAt_ > StreamTimeout) {
+            log(log_, "Local selection did not take: %s; game reports model %d outfit %d",
+                choice.name, native<int>(N::ActorEnum, local),
+                native<int>(N::ActorVariation, local));
+            feedback_ = "Character change did not complete.";
+            requested_ = NoCharacter;
+        } else if (!switched_ && native<BOOL>(N::ActorLoaded, choice.model, 0)) {
+            switched_ = true;
+            const int current = native<int>(N::ActorEnum, local);
+            // The PC native DB declares both SWITCH_PLAYER_TO_ENUM slots as ints.
+            if (current != choice.model)
+                native<void>(N::SwitchPlayer, choice.model, choice.outfit);
+            else
+                native<void>(N::SetVariation, local, choice.outfit);
+        }
+    }
+
+    void ingest() {
+        if (generation_ != network_.generation()) {
+            replica_.reset();
+            history_ = {};
+            serial_.reset();
+            generation_ = network_.generation();
+            if (network_.timedOut())
+                log(log_, "No server reply from %s:%hu within %llu ms", server_.c_str(),
+                    Port, static_cast<unsigned long long>(ConnectTimeoutMs));
+        }
+        if (network_.connected() != lastConnected_) {
+            lastConnected_ = network_.connected();
+            log(log_, lastConnected_ ? "Peer connected" : "Peer disconnected or timed out");
+        }
+        const auto& state = network_.remote();
+        const auto tick = network_.receivedSerial();
+        if (state && (!serial_ || newer(tick, *serial_))) {
+            if (!serial_ || remoteCharacter_ != state->character) {
+                history_ = {};
+                remoteCharacter_ = state->character;
+            }
+            if (history_.push(tick, state->pose)) serial_ = tick;
+        }
+    }
+
+    void render(Actor local, u64 now) {
+        const auto& state = network_.remote();
+        if (!state || !serial_ || now - network_.receivedAt() > 900) {
+            if (replica_.actor()) replica_.reset();
+            return;
+        }
+        const auto elapsed = (now - network_.receivedAt()) * 0.03f;
+        const auto whole = static_cast<u32>(elapsed);
+        const auto pose = history_.sample(*serial_ - 2 + whole, elapsed - whole, 1.f / 30.f);
+        if (!pose) return;
+        const auto tag = state->pose.flags & TestPartner ? "Test partner" : "Player 2";
+        replica_.update(now, *pose, *state, local, position(local), tag, log_);
+        nameTag(replica_.actor(), tag);
+    }
+
+    void overlay(Actor local, u64 now) {
+        const bool hasPeer = network_.remote() && now - network_.receivedAt() < 900;
+        const bool online = network_.mode() != Mode::Offline;
+        const char* status = hasPeer ? "CONNECTED" : network_.connected() ? "WAITING FOR PLAYER DATA" :
+            online ? "CONNECTING" : network_.timedOut() ? "NO SERVER REPLY" : "OFFLINE";
+        drawRect(0.191f, 0.167f, 0.352f, 0.280f, 17, 18, 22, 221, 0.04f);
+        drawText(0.030f, 0.038f, "RDRCoop", 240, 218, 172, 255, Droid, HudTitleSize, Left);
+        drawText(0.030f, 0.072f, status, 228, 223, 213, 255, Droid, HudBodySize, Left);
+
+        char address[64]{}, character[100]{}, detail[120]{};
+        if (addressDraft_) {
+            sprintf_s(address, replaceAddress_ ? "Server IP   [%s]" : "Server IP   %s_",
+                      addressDraft_->c_str());
+        } else {
+            sprintf_s(address, "Server IP   %s", server_.c_str());
+        }
+        sprintf_s(character, "Change character   %s", local ? characterName(active_) : "Loading");
+        const std::array<const char*, 3> labels{address, online ? "Disconnect" : "Join server", character};
+        for (std::size_t i = 0; i < labels.size(); ++i) {
+            const float y = 0.114f + 0.037f * static_cast<float>(i);
+            if (i == row_) drawRect(0.191f, y, 0.329f, 0.033f, 105, 78, 42, 226, 0.08f);
+            drawText(0.034f, y - 0.011f, labels[i], 255, 246, 224, 255, Droid, HudBodySize, Left);
+        }
+
+        if (requested_ != NoCharacter) {
+            sprintf_s(detail, "Loading %s", characterName(requested_));
+        } else if (!feedback_.empty()) {
+            sprintf_s(detail, "%s", feedback_.c_str());
+        } else if (hasPeer) {
+            const bool bot = network_.remote()->pose.flags & TestPartner;
+            sprintf_s(detail, "%s: %s", bot ? "Test partner" : "Player 2", characterName(remoteCharacter_));
+        } else if (!local) {
+            sprintf_s(detail, "Waiting for your Story Mode character.");
+        } else if (network_.timedOut()) {
+            sprintf_s(detail, "Check the server console and its IP.");
+        }
+        if (detail[0])
+            drawText(0.030f, 0.220f, detail, 240, 218, 172, 255, Droid, HudBodySize, Left);
+        drawText(0.030f, 0.265f, addressDraft_ ? "Type IP    Enter  Save    Esc  Cancel" :
+                 "Up/Down  Select    Enter  Use    F9  Close",
+                 230, 230, 230, 255, Droid, 0.020f, Left);
+    }
+
+    std::filesystem::path log_;
+    std::string ini_, server_, feedback_;
+    std::optional<std::string> addressDraft_;
+    UdpSession network_;
+    Replica replica_;
+    MotionHistory history_;
+    std::optional<u32> serial_;
+    Actor lastLocal_{};
+    Clock::time_point nextTick_{Clock::now()};
+    u64 requestedAt_{};
+    u32 generation_{};
+    u16 active_{NoCharacter}, requested_{NoCharacter}, remoteCharacter_{NoCharacter};
+    std::size_t row_{};
+    bool hud_{true}, replaceAddress_{true}, switched_{}, lastConnected_{};
+};
+
+std::mutex keyMutex;
+std::array<DWORD, 32> pendingKeys{};
+std::size_t queuedKeys{};
+void keyHandler(DWORD key, WORD, BYTE, BOOL, BOOL alt, BOOL before, BOOL up) {
+    if (alt || before || up) return;
+    const std::lock_guard lock(keyMutex);
+    if (queuedKeys < pendingKeys.size()) pendingKeys[queuedKeys++] = key;
+}
+
+void scriptMain() {
+    wchar_t image[32768]{};
+    const DWORD length = GetModuleFileNameW(nullptr, image, static_cast<DWORD>(std::size(image)));
+    if (!length || length >= std::size(image)) return;
+    const std::filesystem::path path(image);
+    const auto root = path.parent_path();
+    if (!correctBuild(path)) {
+        log(root / L"RDRCoop.log", "Unsupported executable version. Expected 1.0.42.49788435");
+        return;
+    }
+    Gameplay game(root);
+    for (;;) {
+        std::array<DWORD, pendingKeys.size()> keys{};
+        std::size_t count{};
+        {
+            const std::lock_guard lock(keyMutex);
+            count = queuedKeys;
+            std::copy_n(pendingKeys.begin(), count, keys.begin());
+            queuedKeys = 0;
+        }
+        game.frame({keys.data(), count}, Clock::now(), GetTickCount64());
+        WAIT(0);
+    }
+}
+}
+
+BOOL APIENTRY DllMain(HMODULE instance, DWORD reason, LPVOID reserved) {
+    if (reason == DLL_PROCESS_ATTACH) {
+        scriptRegister(instance, scriptMain);
+        keyboardHandlerRegister(keyHandler);
+    } else if (reason == DLL_PROCESS_DETACH && !reserved) {
+        keyboardHandlerUnregister(keyHandler);
+        scriptUnregister(instance);
+    }
+    return TRUE;
+}
+
+
+

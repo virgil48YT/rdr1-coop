@@ -1,0 +1,1675 @@
+{
+ "file": "E:/Red Dead Redemption/RDR.exe",
+ "image_base": 5368709120,
+ "entry_rva": 16032472,
+ "sections": [
+  {
+   "name": ".text",
+   "va": 4096,
+   "vsize": 17080640,
+   "raw_ptr": 1024,
+   "raw_size": 17080832,
+   "characteristics": 1610612768
+  },
+  {
+   "name": ".rdata",
+   "va": 17088512,
+   "vsize": 15787052,
+   "raw_ptr": 17081856,
+   "raw_size": 15787520,
+   "characteristics": 1073741888
+  },
+  {
+   "name": ".data",
+   "va": 32878592,
+   "vsize": 1481878000,
+   "raw_ptr": 32869376,
+   "raw_size": 5473280,
+   "characteristics": 3221225536
+  },
+  {
+   "name": ".pdata",
+   "va": 1514758144,
+   "vsize": 880380,
+   "raw_ptr": 38342656,
+   "raw_size": 880640,
+   "characteristics": 1073741888
+  },
+  {
+   "name": "_RDATA",
+   "va": 1515638784,
+   "vsize": 8712,
+   "raw_ptr": 39223296,
+   "raw_size": 9216,
+   "characteristics": 1073741888
+  },
+  {
+   "name": "CPADinfo",
+   "va": 1515651072,
+   "vsize": 56,
+   "raw_ptr": 39232512,
+   "raw_size": 512,
+   "characteristics": 3221225536
+  },
+  {
+   "name": ".rsrc",
+   "va": 1515655168,
+   "vsize": 206699,
+   "raw_ptr": 39233024,
+   "raw_size": 206848,
+   "characteristics": 1073741888
+  },
+  {
+   "name": ".reloc",
+   "va": 1515864064,
+   "vsize": 293556,
+   "raw_ptr": 39439872,
+   "raw_size": 293888,
+   "characteristics": 1107296320
+  },
+  {
+   "name": ".rkstr",
+   "va": 1516158976,
+   "vsize": 1111,
+   "raw_ptr": 39733760,
+   "raw_size": 1536,
+   "characteristics": 3758096384
+  }
+ ],
+ "imports": {
+  "advapi32.dll": [
+   "BuildExplicitAccessWithNameW",
+   "BuildSecurityDescriptorW",
+   "ConvertStringSecurityDescriptorToSecurityDescriptorW",
+   "RegCloseKey",
+   "RegCreateKeyExW",
+   "RegDeleteValueW",
+   "RegOpenKeyExW",
+   "RegQueryValueExW",
+   "RegSetValueExW",
+   "SystemFunction036"
+  ],
+  "d3dcompiler_47.dll": [
+   "D3DCompile",
+   "D3DReadFileToBlob",
+   "D3DWriteBlobToFile"
+  ],
+  "gdi32.dll": [
+   "GetStockObject"
+  ],
+  "ole32.dll": [
+   "CoCreateInstance",
+   "CoInitialize",
+   "CoInitializeEx",
+   "CoSetProxyBlanket",
+   "CoTaskMemAlloc",
+   "CoTaskMemFree",
+   "CoUninitialize"
+  ],
+  "shell32.dll": [
+   "SHGetKnownFolderPath",
+   "SHGetSpecialFolderPathW"
+  ],
+  "user32.dll": [
+   "AdjustWindowRect",
+   "ChangeDisplaySettingsExW",
+   "ClientToScreen",
+   "ClipCursor",
+   "CreateDialogParamW",
+   "CreateWindowExW",
+   "DefWindowProcW",
+   "DestroyCursor",
+   "DestroyWindow",
+   "DispatchMessageW",
+   "EnumDisplaySettingsExA",
+   "EnumDisplaySettingsW",
+   "FindWindowA",
+   "GetClientRect",
+   "GetCursor",
+   "GetCursorPos",
+   "GetDoubleClickTime",
+   "GetKeyNameTextW",
+   "GetKeyboardLayout",
+   "GetKeyboardState",
+   "GetMonitorInfoW",
+   "GetSystemMetrics",
+   "GetWindowLongA",
+   "GetWindowLongW",
+   "GetWindowPlacement",
+   "GetWindowRect",
+   "IntersectRect",
+   "IsIconic",
+   "LoadCursorFromFileW",
+   "LoadCursorW",
+   "LoadIconW",
+   "MapVirtualKeyExA",
+   "MessageBoxA",
+   "MessageBoxW",
+   "MonitorFromPoint",
+   "MoveWindow",
+   "MsgWaitForMultipleObjects",
+   "PeekMessageW",
+   "PostMessageW",
+   "PostQuitMessage",
+   "RegisterClassW",
+   "ScreenToClient",
+   "SetClassLongPtrW",
+   "SetCursor",
+   "SetCursorPos",
+   "SetFocus",
+   "SetParent",
+   "SetRect",
+   "SetWindowLongPtrW",
+   "SetWindowLongW",
+   "SetWindowPlacement",
+   "SetWindowPos",
+   "SetWindowTextW",
+   "ShowCursor",
+   "ShowWindow",
+   "ToAsciiEx",
+   "TrackMouseEvent",
+   "TranslateMessage",
+   "UpdateWindow",
+   "VkKeyScanExW"
+  ],
+  "kernel32.dll": [
+   "AcquireSRWLockExclusive",
+   "AcquireSRWLockShared",
+   "AddVectoredExceptionHandler",
+   "AreFileApisANSI",
+   "CloseHandle",
+   "CreateDirectoryW",
+   "CreateEventExW",
+   "CreateEventW",
+   "CreateFileMappingW",
+   "CreateFileW",
+   "CreateMutexA",
+   "CreateMutexW",
+   "CreateNamedPipeW",
+   "CreateProcessA",
+   "CreateProcessW",
+   "CreateSemaphoreA",
+   "CreateSemaphoreExW",
+   "CreateThread",
+   "DeleteCriticalSection",
+   "DeleteFileW",
+   "EnterCriticalSection",
+   "ExitProcess",
+   "FindClose",
+   "FindFirstFileExW",
+   "FindFirstFileW",
+   "FindNextFileW",
+   "FlushFileBuffers",
+   "FormatMessageA",
+   "FormatMessageW",
+   "FreeLibrary",
+   "GetCommandLineA",
+   "GetComputerNameA",
+   "GetCurrentDirectoryA",
+   "GetCurrentProcess",
+   "GetCurrentProcessId",
+   "GetCurrentThread",
+   "GetCurrentThreadId",
+   "GetExitCodeThread",
+   "GetFileAttributesExW",
+   "GetFileAttributesW",
+   "GetFileInformationByHandleEx",
+   "GetFileSizeEx",
+   "GetFileTime",
+   "GetFileType",
+   "GetFullPathNameW",
+   "GetLastError",
+   "GetLocalTime",
+   "GetModuleFileNameA",
+   "GetModuleFileNameW",
+   "GetModuleHandleA",
+   "GetModuleHandleW",
+   "GetPhysicallyInstalledSystemMemory",
+   "GetProcAddress",
+   "GetProcessHeap",
+   "GetStartupInfoW",
+   "GetStdHandle",
+   "GetSystemDirectoryW",
+   "GetSystemInfo",
+   "GetSystemTimeAsFileTime",
+   "GetTempFileNameW",
+   "GetTempPathW",
+   "GetThreadPriority",
+   "GetTickCount",
+   "GetUserDefaultLocaleName",
+   "GetVersion",
+   "GetVolumeInformationA",
+   "GlobalMemoryStatus",
+   "GlobalMemoryStatusEx",
+   "HeapAlloc",
+   "HeapFree",
+   "InitializeCriticalSection",
+   "InitializeCriticalSectionAndSpinCount",
+   "InitializeSListHead",
+   "InitializeSRWLock",
+   "IsDebuggerPresent",
+   "IsProcessorFeaturePresent",
+   "LeaveCriticalSection",
+   "LoadLibraryA",
+   "LoadLibraryExA",
+   "LoadLibraryExW",
+   "LoadLibraryW",
+   "LocalAlloc",
+   "LocalFree",
+   "LocaleNameToLCID",
+   "LockFileEx",
+   "MapViewOfFile",
+   "MoveFileW",
+   "MultiByteToWideChar",
+   "OpenProcess",
+   "OpenSemaphoreA",
+   "OutputDebugStringW",
+   "QueryPerformanceCounter",
+   "QueryPerformanceFrequency",
+   "RaiseException",
+   "ReadFile",
+   "ReleaseMutex",
+   "ReleaseSRWLockExclusive",
+   "ReleaseSRWLockShared",
+   "ReleaseSemaphore",
+   "RemoveDirectoryW",
+   "ResetEvent",
+   "ResumeThread",
+   "RtlCaptureContext",
+   "RtlLookupFunctionEntry",
+   "RtlVirtualUnwind",
+   "SetEndOfFile",
+   "SetEvent",
+   "SetFileInformationByHandle",
+   "SetFilePointerEx",
+   "SetLastError",
+   "SetNamedPipeHandleState",
+   "SetThreadAffinityMask",
+   "SetThreadDescription",
+   "SetThreadPriority",
+   "SetUnhandledExceptionFilter",
+   "Sleep",
+   "SleepEx",
+   "SwitchToThread",
+   "TerminateProcess",
+   "TransactNamedPipe",
+   "TryEnterCriticalSection",
+   "UnhandledExceptionFilter",
+   "UnlockFileEx",
+   "UnmapViewOfFile",
+   "VerSetConditionMask",
+   "VerifyVersionInfoW",
+   "VirtualAlloc",
+   "VirtualFree",
+   "VirtualProtect",
+   "VirtualQuery",
+   "WaitForSingleObject",
+   "WaitForSingleObjectEx",
+   "WaitNamedPipeW",
+   "WideCharToMultiByte",
+   "WriteFile"
+  ],
+  "oleaut32.dll": [
+   "ord#2",
+   "ord#6"
+  ],
+  "msvcp140.dll": [
+   "??0?$basic_ios@DU?$char_traits@D@std@@@std@@IEAA@XZ",
+   "??0?$basic_ios@_WU?$char_traits@_W@std@@@std@@IEAA@XZ",
+   "??0?$basic_iostream@DU?$char_traits@D@std@@@std@@QEAA@PEAV?$basic_streambuf@DU?$char_traits@D@std@@@1@@Z",
+   "??0?$basic_iostream@_WU?$char_traits@_W@std@@@std@@QEAA@PEAV?$basic_streambuf@_WU?$char_traits@_W@std@@@1@@Z",
+   "??0?$basic_ostream@DU?$char_traits@D@std@@@std@@QEAA@PEAV?$basic_streambuf@DU?$char_traits@D@std@@@1@_N@Z",
+   "??0?$basic_streambuf@DU?$char_traits@D@std@@@std@@IEAA@XZ",
+   "??0?$basic_streambuf@_WU?$char_traits@_W@std@@@std@@IEAA@XZ",
+   "??0?$codecvt@_WDU_Mbstatet@@@std@@QEAA@_K@Z",
+   "??0_Lockit@std@@QEAA@H@Z",
+   "??1?$basic_ios@DU?$char_traits@D@std@@@std@@UEAA@XZ",
+   "??1?$basic_ios@_WU?$char_traits@_W@std@@@std@@UEAA@XZ",
+   "??1?$basic_iostream@DU?$char_traits@D@std@@@std@@UEAA@XZ",
+   "??1?$basic_iostream@_WU?$char_traits@_W@std@@@std@@UEAA@XZ",
+   "??1?$basic_ostream@DU?$char_traits@D@std@@@std@@UEAA@XZ",
+   "??1?$basic_streambuf@DU?$char_traits@D@std@@@std@@UEAA@XZ",
+   "??1?$basic_streambuf@_WU?$char_traits@_W@std@@@std@@UEAA@XZ",
+   "??1?$codecvt@_WDU_Mbstatet@@@std@@MEAA@XZ",
+   "??1_Lockit@std@@QEAA@XZ",
+   "??4?$_Yarn@D@std@@QEAAAEAV01@PEBD@Z",
+   "??6?$basic_ostream@DU?$char_traits@D@std@@@std@@QEAAAEAV01@G@Z",
+   "??6?$basic_ostream@DU?$char_traits@D@std@@@std@@QEAAAEAV01@H@Z",
+   "??6?$basic_ostream@DU?$char_traits@D@std@@@std@@QEAAAEAV01@I@Z",
+   "??6?$basic_ostream@DU?$char_traits@D@std@@@std@@QEAAAEAV01@K@Z",
+   "??6?$basic_ostream@DU?$char_traits@D@std@@@std@@QEAAAEAV01@P6AAEAV01@AEAV01@@Z@Z",
+   "??6?$basic_ostream@DU?$char_traits@D@std@@@std@@QEAAAEAV01@P6AAEAVios_base@1@AEAV21@@Z@Z",
+   "??6?$basic_ostream@DU?$char_traits@D@std@@@std@@QEAAAEAV01@PEBX@Z",
+   "??6?$basic_ostream@DU?$char_traits@D@std@@@std@@QEAAAEAV01@_K@Z",
+   "??Bid@locale@std@@QEAA_KXZ",
+   "??_7?$basic_ios@DU?$char_traits@D@std@@@std@@6B@",
+   "??_7?$codecvt@_WDU_Mbstatet@@@std@@6B@",
+   "??_7_Facet_base@std@@6B@",
+   "??_7codecvt_base@std@@6B@",
+   "??_7facet@locale@std@@6B@",
+   "??_7ios_base@std@@6B@",
+   "?_Addfac@_Locimp@locale@std@@AEAAXPEAVfacet@23@_K@Z",
+   "?_Decref@facet@locale@std@@UEAAPEAV_Facet_base@3@XZ",
+   "?_Getcat@?$ctype@_W@std@@SA_KPEAPEBVfacet@locale@2@PEBV42@@Z",
+   "?_Getgloballocale@locale@std@@CAPEAV_Locimp@12@XZ",
+   "?_Incref@facet@locale@std@@UEAAXXZ",
+   "?_Init@locale@std@@CAPEAV_Locimp@12@_N@Z",
+   "?_Ios_base_dtor@ios_base@std@@CAXPEAV12@@Z",
+   "?_Locimp_Addfac@_Locimp@locale@std@@CAXPEAV123@PEAVfacet@23@_K@Z",
+   "?_Lock@?$basic_streambuf@DU?$char_traits@D@std@@@std@@UEAAXXZ",
+   "?_Lock@?$basic_streambuf@_WU?$char_traits@_W@std@@@std@@UEAAXXZ",
+   "?_New_Locimp@_Locimp@locale@std@@CAPEAV123@AEBV123@@Z",
+   "?_Osfx@?$basic_ostream@DU?$char_traits@D@std@@@std@@QEAAXXZ",
+   "?_Osfx@?$basic_ostream@_WU?$char_traits@_W@std@@@std@@QEAAXXZ",
+   "?_Pninc@?$basic_streambuf@DU?$char_traits@D@std@@@std@@IEAAPEADXZ",
+   "?_Pninc@?$basic_streambuf@_WU?$char_traits@_W@std@@@std@@IEAAPEA_WXZ",
+   "?_Raise_handler@std@@3P6AXAEBVexception@stdext@@@ZEA",
+   "?_Syserror_map@std@@YAPEBDH@Z",
+   "?_Throw_C_error@std@@YAXH@Z",
+   "?_Unlock@?$basic_streambuf@DU?$char_traits@D@std@@@std@@UEAAXXZ",
+   "?_Unlock@?$basic_streambuf@_WU?$char_traits@_W@std@@@std@@UEAAXXZ",
+   "?_Winerror_map@std@@YAHH@Z",
+   "?_Xbad_function_call@std@@YAXXZ",
+   "?_Xinvalid_argument@std@@YAXPEBD@Z",
+   "?_Xlength_error@std@@YAXPEBD@Z",
+   "?_Xout_of_range@std@@YAXPEBD@Z",
+   "?eback@?$basic_streambuf@DU?$char_traits@D@std@@@std@@IEBAPEADXZ",
+   "?egptr@?$basic_streambuf@DU?$char_traits@D@std@@@std@@IEBAPEADXZ",
+   "?epptr@?$basic_streambuf@DU?$char_traits@D@std@@@std@@IEBAPEADXZ",
+   "?flush@?$basic_ostream@DU?$char_traits@D@std@@@std@@QEAAAEAV12@XZ",
+   "?flush@?$basic_ostream@_WU?$char_traits@_W@std@@@std@@QEAAAEAV12@XZ",
+   "?getloc@ios_base@std@@QEBA?AVlocale@2@XZ",
+   "?gptr@?$basic_streambuf@DU?$char_traits@D@std@@@std@@IEBAPEADXZ",
+   "?id@?$codecvt@_WDU_Mbstatet@@@std@@2V0locale@2@A",
+   "?id@?$ctype@_W@std@@2V0locale@2@A",
+   "?imbue@?$basic_streambuf@DU?$char_traits@D@std@@@std@@MEAAXAEBVlocale@2@@Z",
+   "?imbue@?$basic_streambuf@_WU?$char_traits@_W@std@@@std@@MEAAXAEBVlocale@2@@Z",
+   "?in@?$codecvt@_WDU_Mbstatet@@@std@@QEBAHAEAU_Mbstatet@@PEBD1AEAPEBDPEA_W3AEAPEA_W@Z",
+   "?out@?$codecvt@_WDU_Mbstatet@@@std@@QEBAHAEAU_Mbstatet@@PEB_W1AEAPEB_WPEAD3AEAPEAD@Z",
+   "?pbase@?$basic_streambuf@DU?$char_traits@D@std@@@std@@IEBAPEADXZ",
+   "?pptr@?$basic_streambuf@DU?$char_traits@D@std@@@std@@IEBAPEADXZ",
+   "?put@?$basic_ostream@DU?$char_traits@D@std@@@std@@QEAAAEAV12@D@Z",
+   "?setbuf@?$basic_streambuf@DU?$char_traits@D@std@@@std@@MEAAPEAV12@PEAD_J@Z",
+   "?setbuf@?$basic_streambuf@_WU?$char_traits@_W@std@@@std@@MEAAPEAV12@PEA_W_J@Z",
+   "?setstate@?$basic_ios@DU?$char_traits@D@std@@@std@@QEAAXH_N@Z",
+   "?setstate@?$basic_ios@_WU?$char_traits@_W@std@@@std@@QEAAXH_N@Z",
+   "?setw@std@@YA?AU?$_Smanip@_J@1@_J@Z",
+   "?showmanyc@?$basic_streambuf@DU?$char_traits@D@std@@@std@@MEAA_JXZ",
+   "?showmanyc@?$basic_streambuf@_WU?$char_traits@_W@std@@@std@@MEAA_JXZ",
+   "?sputc@?$basic_streambuf@DU?$char_traits@D@std@@@std@@QEAAHD@Z",
+   "?sputc@?$basic_streambuf@_WU?$char_traits@_W@std@@@std@@QEAAG_W@Z",
+   "?sputn@?$basic_streambuf@DU?$char_traits@D@std@@@std@@QEAA_JPEBD_J@Z",
+   "?sputn@?$basic_streambuf@_WU?$char_traits@_W@std@@@std@@QEAA_JPEB_W_J@Z",
+   "?sync@?$basic_streambuf@DU?$char_traits@D@std@@@std@@MEAAHXZ",
+   "?sync@?$basic_streambuf@_WU?$char_traits@_W@std@@@std@@MEAAHXZ",
+   "?uflow@?$basic_streambuf@DU?$char_traits@D@std@@@std@@MEAAHXZ",
+   "?uflow@?$basic_streambuf@_WU?$char_traits@_W@std@@@std@@MEAAGXZ",
+   "?widen@?$basic_ios@DU?$char_traits@D@std@@@std@@QEBADD@Z",
+   "?widen@?$ctype@_W@std@@QEBA_WD@Z",
+   "?xsgetn@?$basic_streambuf@DU?$char_traits@D@std@@@std@@MEAA_JPEAD_J@Z",
+   "?xsgetn@?$basic_streambuf@_WU?$char_traits@_W@std@@@std@@MEAA_JPEA_W_J@Z",
+   "?xsputn@?$basic_streambuf@DU?$char_traits@D@std@@@std@@MEAA_JPEBD_J@Z",
+   "?xsputn@?$basic_streambuf@_WU?$char_traits@_W@std@@@std@@MEAA_JPEB_W_J@Z",
+   "_Mtx_destroy_in_situ",
+   "_Mtx_init_in_situ",
+   "_Mtx_lock",
+   "_Mtx_unlock",
+   "_Query_perf_counter",
+   "_Query_perf_frequency",
+   "_Thrd_hardware_concurrency",
+   "_Xtime_get_ticks"
+  ],
+  "winmm.dll": [
+   "timeGetTime"
+  ],
+  "vcruntime140.dll": [
+   "_CxxThrowException",
+   "__C_specific_handler",
+   "__RTDynamicCast",
+   "__RTtypeid",
+   "__current_exception",
+   "__current_exception_context",
+   "__std_type_info_compare",
+   "__std_type_info_name",
+   "memchr",
+   "memcmp",
+   "memcpy",
+   "memmove",
+   "memset",
+   "strchr",
+   "strrchr",
+   "strstr",
+   "wcsrchr",
+   "wcsstr"
+  ],
+  "vcruntime140_1.dll": [
+   "__CxxFrameHandler4"
+  ],
+  "api-ms-win-crt-stdio-l1-1-0.dll": [
+   "__acrt_iob_func",
+   "__p__commode",
+   "__stdio_common_vfprintf",
+   "__stdio_common_vsnprintf_s",
+   "__stdio_common_vsprintf",
+   "__stdio_common_vsprintf_p",
+   "__stdio_common_vsprintf_s",
+   "__stdio_common_vsscanf",
+   "__stdio_common_vswprintf",
+   "__stdio_common_vswscanf",
+   "_set_fmode",
+   "fclose",
+   "ferror",
+   "fflush",
+   "fopen",
+   "fopen_s",
+   "fputc",
+   "fread",
+   "fseek",
+   "ftell",
+   "fwrite"
+  ],
+  "api-ms-win-crt-runtime-l1-1-0.dll": [
+   "_Exit",
+   "__p___argc",
+   "__p___argv",
+   "_c_exit",
+   "_cexit",
+   "_configure_narrow_argv",
+   "_crt_atexit",
+   "_errno",
+   "_exit",
+   "_get_narrow_winmain_command_line",
+   "_initialize_narrow_environment",
+   "_initialize_onexit_table",
+   "_initterm",
+   "_initterm_e",
+   "_invalid_parameter_noinfo_noreturn",
+   "_invoke_watson",
+   "_register_onexit_function",
+   "_register_thread_local_exe_atexit_callback",
+   "_seh_filter_exe",
+   "_set_app_type",
+   "abort",
+   "exit",
+   "signal",
+   "terminate"
+  ],
+  "api-ms-win-crt-string-l1-1-0.dll": [
+   "_stricmp",
+   "_strlwr",
+   "_strnicmp",
+   "_strupr",
+   "_wcsicmp",
+   "_wcsnicmp",
+   "isalnum",
+   "isalpha",
+   "isdigit",
+   "isspace",
+   "strcmp",
+   "strcpy_s",
+   "strncmp",
+   "strncpy",
+   "strncpy_s",
+   "strtok",
+   "tolower",
+   "toupper",
+   "wcscat_s",
+   "wcscpy_s"
+  ],
+  "api-ms-win-crt-convert-l1-1-0.dll": [
+   "atof",
+   "atoi",
+   "mbstowcs_s",
+   "mbtowc",
+   "strtof",
+   "strtol",
+   "strtoul",
+   "strtoull",
+   "wcstombs",
+   "wcstombs_s"
+  ],
+  "api-ms-win-crt-heap-l1-1-0.dll": [
+   "_aligned_free",
+   "_aligned_malloc",
+   "_aligned_realloc",
+   "_set_new_mode",
+   "calloc",
+   "free",
+   "malloc",
+   "realloc"
+  ],
+  "api-ms-win-crt-time-l1-1-0.dll": [
+   "_time64"
+  ],
+  "api-ms-win-crt-math-l1-1-0.dll": [
+   "__setusermatherr",
+   "_fdclass",
+   "acosf",
+   "asinf",
+   "atan2f",
+   "atanf",
+   "ceilf",
+   "cos",
+   "cosf",
+   "coshf",
+   "exp",
+   "exp2f",
+   "expf",
+   "floorf",
+   "fmodf",
+   "log10f",
+   "log2f",
+   "logf",
+   "powf",
+   "roundf",
+   "sin",
+   "sinf",
+   "sinhf",
+   "sqrtf",
+   "tanf",
+   "tanhf"
+  ],
+  "api-ms-win-crt-utility-l1-1-0.dll": [
+   "bsearch",
+   "qsort",
+   "rand",
+   "srand"
+  ],
+  "api-ms-win-crt-locale-l1-1-0.dll": [
+   "___lc_codepage_func",
+   "_configthreadlocale"
+  ],
+  "d3d12.dll": [
+   "D3D12SerializeVersionedRootSignature",
+   "ord#101",
+   "ord#102"
+  ],
+  "dinput8.dll": [
+   "DirectInput8Create"
+  ],
+  "dxgi.dll": [
+   "CreateDXGIFactory2"
+  ],
+  "xinput1_4.dll": [
+   "ord#2",
+   "ord#3",
+   "ord#4"
+  ],
+  "bink2w64.dll": [
+   "BinkClose",
+   "BinkDoFrame",
+   "BinkGetError",
+   "BinkGetFrameBuffersInfo",
+   "BinkGetTrackID",
+   "BinkNextFrame",
+   "BinkOpen",
+   "BinkOpenXAudio2",
+   "BinkPause",
+   "BinkRegisterFrameBuffers",
+   "BinkSetMemory",
+   "BinkSetSoundSystem2",
+   "BinkSetSoundTrack",
+   "BinkSetVolume",
+   "BinkShouldSkip",
+   "BinkWait"
+  ],
+  "api-ms-win-crt-filesystem-l1-1-0.dll": [
+   "_wstat64"
+  ],
+  "sl.interposer.dll": [
+   "slEvaluateFeature",
+   "slFreeResources",
+   "slGetFeatureFunction",
+   "slGetFeatureRequirements",
+   "slGetNewFrameToken",
+   "slInit",
+   "slIsFeatureSupported",
+   "slSetConstants",
+   "slSetD3DDevice",
+   "slSetFeatureLoaded",
+   "slSetTag",
+   "slShutdown",
+   "slUpgradeInterface"
+  ]
+ },
+ "keywords": {
+  "snuSocket": {
+   "strings": {
+    "ascii": [
+     {
+      "rva": 30068448,
+      "file_off": 30061792,
+      "section": ".rdata",
+      "context": "snuSocket"
+     }
+    ],
+    "utf16": []
+   },
+   "rtti": [],
+   "vtables": [],
+   "code_refs": [
+    4389749
+   ],
+   "data_refs": []
+  },
+  "NetSession": {
+   "strings": {
+    "ascii": [
+     {
+      "rva": 29870923,
+      "file_off": 29864267,
+      "section": ".rdata",
+      "context": "NetSessionObject"
+     },
+     {
+      "rva": 29871761,
+      "file_off": 29865105,
+      "section": ".rdata",
+      "context": "NetSessionObjectID"
+     },
+     {
+      "rva": 30122200,
+      "file_off": 30115544,
+      "section": ".rdata",
+      "context": "NetSession"
+     }
+    ],
+    "utf16": []
+   },
+   "rtti": [],
+   "vtables": [],
+   "code_refs": [
+    4846864
+   ],
+   "data_refs": []
+  },
+  "RdR2NetClient": {
+   "strings": {
+    "ascii": [
+     {
+      "rva": 30122712,
+      "file_off": 30116056,
+      "section": ".rdata",
+      "context": "RdR2NetClient"
+     },
+     {
+      "rva": 30124216,
+      "file_off": 30117560,
+      "section": ".rdata",
+      "context": "RdR2NetClient(<0x%I64x>)"
+     },
+     {
+      "rva": 30124248,
+      "file_off": 30117592,
+      "section": ".rdata",
+      "context": "RdR2NetClient(%s)"
+     }
+    ],
+    "utf16": []
+   },
+   "rtti": [],
+   "vtables": [],
+   "code_refs": [
+    4848528,
+    4861071,
+    4916529,
+    4916542,
+    4922239
+   ],
+   "data_refs": []
+  },
+  "NetObject": {
+   "strings": {
+    "ascii": [
+     {
+      "rva": 30125879,
+      "file_off": 30119223,
+      "section": ".rdata",
+      "context": "NetObjectNotInGC"
+     },
+     {
+      "rva": 30126560,
+      "file_off": 30119904,
+      "section": ".rdata",
+      "context": "NetObjectManager::NetObjectRequestOwnershipMultipleEvent"
+     },
+     {
+      "rva": 30126578,
+      "file_off": 30119922,
+      "section": ".rdata",
+      "context": "NetObjectRequestOwnershipMultipleEvent"
+     },
+     {
+      "rva": 30126656,
+      "file_off": 30120000,
+      "section": ".rdata",
+      "context": "NetObjectManager::NetObjectTransferOwnershipMultipleEvent"
+     },
+     {
+      "rva": 30126674,
+      "file_off": 30120018,
+      "section": ".rdata",
+      "context": "NetObjectTransferOwnershipMultipleEvent"
+     },
+     {
+      "rva": 30126720,
+      "file_off": 30120064,
+      "section": ".rdata",
+      "context": "NetObjectManager::NetObjectGrantOwnershipMultipleEvent"
+     },
+     {
+      "rva": 30126738,
+      "file_off": 30120082,
+      "section": ".rdata",
+      "context": "NetObjectGrantOwnershipMultipleEvent"
+     },
+     {
+      "rva": 30126776,
+      "file_off": 30120120,
+      "section": ".rdata",
+      "context": "NetObjectManager::NetObjectRejectOwnershipMultipleEvent"
+     },
+     {
+      "rva": 30126794,
+      "file_off": 30120138,
+      "section": ".rdata",
+      "context": "NetObjectRejectOwnershipMultipleEvent"
+     },
+     {
+      "rva": 30126832,
+      "file_off": 30120176,
+      "section": ".rdata",
+      "context": "NetObjectManager::NetObjectOwnershipMultipleDeniedEvent"
+     },
+     {
+      "rva": 30126850,
+      "file_off": 30120194,
+      "section": ".rdata",
+      "context": "NetObjectOwnershipMultipleDeniedEvent"
+     },
+     {
+      "rva": 30129464,
+      "file_off": 30122808,
+      "section": ".rdata",
+      "context": "NetObjectRequestStatusEvent"
+     },
+     {
+      "rva": 30129496,
+      "file_off": 30122840,
+      "section": ".rdata",
+      "context": "NetObjectRequestStatusResponseEvent"
+     },
+     {
+      "rva": 30129856,
+      "file_off": 30123200,
+      "section": ".rdata",
+      "context": "NetObjectBase"
+     },
+     {
+      "rva": 30130344,
+      "file_off": 30123688,
+      "section": ".rdata",
+      "context": "NetObjectBase::NetObjectVerifyOwnerResponseEvent"
+     },
+     {
+      "rva": 30130359,
+      "file_off": 30123703,
+      "section": ".rdata",
+      "context": "NetObjectVerifyOwnerResponseEvent"
+     },
+     {
+      "rva": 30130400,
+      "file_off": 30123744,
+      "section": ".rdata",
+      "context": "NetObjectBase::NetObjectVerifyOwnerEvent"
+     },
+     {
+      "rva": 30130415,
+      "file_off": 30123759,
+      "section": ".rdata",
+      "context": "NetObjectVerifyOwnerEvent"
+     },
+     {
+      "rva": 30130536,
+      "file_off": 30123880,
+      "section": ".rdata",
+      "context": "NetObjectBase::NetObjectGrantOwnershipEvent"
+     },
+     {
+      "rva": 30130551,
+      "file_off": 30123895,
+      "section": ".rdata",
+      "context": "NetObjectGrantOwnershipEvent"
+     },
+     {
+      "rva": 30130600,
+      "file_off": 30123944,
+      "section": ".rdata",
+      "context": "NetObjectBase::NetObjectOwnershipDeniedEvent"
+     },
+     {
+      "rva": 30130615,
+      "file_off": 30123959,
+      "section": ".rdata",
+      "context": "NetObjectOwnershipDeniedEvent"
+     },
+     {
+      "rva": 30130648,
+      "file_off": 30123992,
+      "section": ".rdata",
+      "context": "NetObjectBase::NetObjAckMsg"
+     },
+     {
+      "rva": 30130712,
+      "file_off": 30124056,
+      "section": ".rdata",
+      "context": "NetObjectBase::DataSyncMsg"
+     },
+     {
+      "rva": 30130784,
+      "file_off": 30124128,
+      "section": ".rdata",
+      "context": "NetObjectCreatedObject"
+     },
+     {
+      "rva": 30130840,
+      "file_off": 30124184,
+      "section": ".rdata",
+      "context": "NetObjectBase::NetObjectTransferOwnershipEvent"
+     },
+     {
+      "rva": 30130855,
+      "file_off": 30124199,
+      "section": ".rdata",
+      "context": "NetObjectTransferOwnershipEvent"
+     },
+     {
+      "rva": 30130888,
+      "file_off": 30124232,
+      "section": ".rdata",
+      "context": "NetObjectBase::NetObjectRejectOwnershipEvent"
+     },
+     {
+      "rva": 30130903,
+      "file_off": 30124247,
+      "section": ".rdata",
+      "context": "NetObjectRejectOwnershipEvent"
+     },
+     {
+      "rva": 30130952,
+      "file_off": 30124296,
+      "section": ".rdata",
+      "context": "NetObjectBase::NetObjectRequestOwnershipEvent"
+     },
+     {
+      "rva": 30130967,
+      "file_off": 30124311,
+      "section": ".rdata",
+      "context": "NetObjectRequestOwnershipEvent"
+     },
+     {
+      "rva": 30131016,
+      "file_off": 30124360,
+      "section": ".rdata",
+      "context": "NetObjectCreateEvent"
+     },
+     {
+      "rva": 30131056,
+      "file_off": 30124400,
+      "section": ".rdata",
+      "context": "NetObjectRequestEvent"
+     },
+     {
+      "rva": 30131096,
+      "file_off": 30124440,
+      "section": ".rdata",
+      "context": "NetObjectLocallyDestroyedEvent"
+     },
+     {
+      "rva": 30131160,
+      "file_off": 30124504,
+      "section": ".rdata",
+      "context": "NetObjectRemoveEvent"
+     },
+     {
+      "rva": 30131200,
+      "file_off": 30124544,
+      "section": ".rdata",
+      "context": "NetObjectEvent"
+     }
+    ],
+    "utf16": []
+   },
+   "rtti": [],
+   "vtables": [],
+   "code_refs": [
+    5120837,
+    5120903
+   ],
+   "data_refs": []
+  },
+  "NetClient": {
+   "strings": {
+    "ascii": [
+     {
+      "rva": 30122716,
+      "file_off": 30116060,
+      "section": ".rdata",
+      "context": "NetClient"
+     },
+     {
+      "rva": 30124220,
+      "file_off": 30117564,
+      "section": ".rdata",
+      "context": "NetClient(<0x%I64x>)"
+     },
+     {
+      "rva": 30124252,
+      "file_off": 30117596,
+      "section": ".rdata",
+      "context": "NetClient(%s)"
+     }
+    ],
+    "utf16": []
+   },
+   "rtti": [],
+   "vtables": [],
+   "code_refs": [],
+   "data_refs": []
+  },
+  "GameSpy": {
+   "strings": {
+    "ascii": [],
+    "utf16": []
+   },
+   "rtti": [],
+   "vtables": [],
+   "code_refs": [],
+   "data_refs": []
+  },
+  "gamespy": {
+   "strings": {
+    "ascii": [],
+    "utf16": []
+   },
+   "rtti": [],
+   "vtables": [],
+   "code_refs": [],
+   "data_refs": []
+  },
+  "gpsz": {
+   "strings": {
+    "ascii": [],
+    "utf16": []
+   },
+   "rtti": [],
+   "vtables": [],
+   "code_refs": [],
+   "data_refs": []
+  },
+  "gpcm": {
+   "strings": {
+    "ascii": [],
+    "utf16": []
+   },
+   "rtti": [],
+   "vtables": [],
+   "code_refs": [],
+   "data_refs": []
+  },
+  "gcdmaster": {
+   "strings": {
+    "ascii": [],
+    "utf16": []
+   },
+   "rtti": [],
+   "vtables": [],
+   "code_refs": [],
+   "data_refs": []
+  },
+  "peerchat": {
+   "strings": {
+    "ascii": [],
+    "utf16": []
+   },
+   "rtti": [],
+   "vtables": [],
+   "code_refs": [],
+   "data_refs": []
+  },
+  "qr2": {
+   "strings": {
+    "ascii": [],
+    "utf16": []
+   },
+   "rtti": [],
+   "vtables": [],
+   "code_refs": [],
+   "data_refs": []
+  },
+  "rage::net": {
+   "strings": {
+    "ascii": [],
+    "utf16": []
+   },
+   "rtti": [],
+   "vtables": [],
+   "code_refs": [],
+   "data_refs": []
+  },
+  "netSocket": {
+   "strings": {
+    "ascii": [],
+    "utf16": []
+   },
+   "rtti": [],
+   "vtables": [],
+   "code_refs": [],
+   "data_refs": []
+  },
+  "NetConnection": {
+   "strings": {
+    "ascii": [],
+    "utf16": []
+   },
+   "rtti": [],
+   "vtables": [],
+   "code_refs": [],
+   "data_refs": []
+  },
+  "NetReplicator": {
+   "strings": {
+    "ascii": [],
+    "utf16": []
+   },
+   "rtti": [],
+   "vtables": [],
+   "code_refs": [],
+   "data_refs": []
+  },
+  "Replication": {
+   "strings": {
+    "ascii": [
+     {
+      "rva": 29865024,
+      "file_off": 29858368,
+      "section": ".rdata",
+      "context": "ReplicationMode"
+     },
+     {
+      "rva": 30617592,
+      "file_off": 30610936,
+      "section": ".rdata",
+      "context": "ReplicationEnable"
+     },
+     {
+      "rva": 30731160,
+      "file_off": 30724504,
+      "section": ".rdata",
+      "context": "ReplicationTrack"
+     }
+    ],
+    "utf16": []
+   },
+   "rtti": [],
+   "vtables": [],
+   "code_refs": [
+    2135563,
+    13039335,
+    13114024
+   ],
+   "data_refs": []
+  },
+  "ObjectOwnership": {
+   "strings": {
+    "ascii": [
+     {
+      "rva": 30126853,
+      "file_off": 30120197,
+      "section": ".rdata",
+      "context": "ObjectOwnershipMultipleDeniedEvent"
+     },
+     {
+      "rva": 30130618,
+      "file_off": 30123962,
+      "section": ".rdata",
+      "context": "ObjectOwnershipDeniedEvent"
+     }
+    ],
+    "utf16": []
+   },
+   "rtti": [],
+   "vtables": [],
+   "code_refs": [],
+   "data_refs": []
+  },
+  "NetPlayer": {
+   "strings": {
+    "ascii": [
+     {
+      "rva": 30078792,
+      "file_off": 30072136,
+      "section": ".rdata",
+      "context": "NetPlayersList"
+     },
+     {
+      "rva": 30129328,
+      "file_off": 30122672,
+      "section": ".rdata",
+      "context": "NetPlayerCtxtMenu"
+     }
+    ],
+    "utf16": []
+   },
+   "rtti": [],
+   "vtables": [],
+   "code_refs": [
+    4671264,
+    4730703,
+    5085299
+   ],
+   "data_refs": []
+  },
+  "rline": {
+   "strings": {
+    "ascii": [
+     {
+      "rva": 30072844,
+      "file_off": 30066188,
+      "section": ".rdata",
+      "context": "rline"
+     }
+    ],
+    "utf16": []
+   },
+   "rtti": [],
+   "vtables": [],
+   "code_refs": [
+    4546928
+   ],
+   "data_refs": []
+  },
+  "RosNet": {
+   "strings": {
+    "ascii": [],
+    "utf16": []
+   },
+   "rtti": [],
+   "vtables": [],
+   "code_refs": [],
+   "data_refs": []
+  },
+  "NetworkManager": {
+   "strings": {
+    "ascii": [],
+    "utf16": []
+   },
+   "rtti": [],
+   "vtables": [],
+   "code_refs": [],
+   "data_refs": []
+  },
+  "Matchmaking": {
+   "strings": {
+    "ascii": [],
+    "utf16": []
+   },
+   "rtti": [],
+   "vtables": [],
+   "code_refs": [],
+   "data_refs": []
+  },
+  "SessionHost": {
+   "strings": {
+    "ascii": [
+     {
+      "rva": 30069431,
+      "file_off": 30062775,
+      "section": ".rdata",
+      "context": "SessionHosted"
+     }
+    ],
+    "utf16": []
+   },
+   "rtti": [],
+   "vtables": [],
+   "code_refs": [],
+   "data_refs": []
+  },
+  "LanSession": {
+   "strings": {
+    "ascii": [],
+    "utf16": []
+   },
+   "rtti": [],
+   "vtables": [],
+   "code_refs": [],
+   "data_refs": []
+  },
+  "netsession": {
+   "strings": {
+    "ascii": [],
+    "utf16": []
+   },
+   "rtti": [],
+   "vtables": [],
+   "code_refs": [],
+   "data_refs": []
+  },
+  "netsocket": {
+   "strings": {
+    "ascii": [],
+    "utf16": []
+   },
+   "rtti": [],
+   "vtables": [],
+   "code_refs": [],
+   "data_refs": []
+  },
+  "MultipLayer": {
+   "strings": {
+    "ascii": [],
+    "utf16": []
+   },
+   "rtti": [],
+   "vtables": [],
+   "code_refs": [],
+   "data_refs": []
+  },
+  "multiplayer": {
+   "strings": {
+    "ascii": [
+     {
+      "rva": 30128128,
+      "file_off": 30121472,
+      "section": ".rdata",
+      "context": "multiplayerIcons"
+     }
+    ],
+    "utf16": []
+   },
+   "rtti": [],
+   "vtables": [],
+   "code_refs": [
+    5006722,
+    5007514
+   ],
+   "data_refs": []
+  },
+  "coop": {
+   "strings": {
+    "ascii": [],
+    "utf16": []
+   },
+   "rtti": [],
+   "vtables": [],
+   "code_refs": [],
+   "data_refs": []
+  },
+  "Coop": {
+   "strings": {
+    "ascii": [
+     {
+      "rva": 29964388,
+      "file_off": 29957732,
+      "section": ".rdata",
+      "context": "Coop"
+     },
+     {
+      "rva": 29965190,
+      "file_off": 29958534,
+      "section": ".rdata",
+      "context": "Coop"
+     }
+    ],
+    "utf16": []
+   },
+   "rtti": [],
+   "vtables": [],
+   "code_refs": [],
+   "data_refs": []
+  },
+  "NETWORK_SESSION": {
+   "strings": {
+    "ascii": [],
+    "utf16": []
+   },
+   "rtti": [],
+   "vtables": [],
+   "code_refs": [],
+   "data_refs": []
+  },
+  "NETWORK_IS_SESSION": {
+   "strings": {
+    "ascii": [],
+    "utf16": []
+   },
+   "rtti": [],
+   "vtables": [],
+   "code_refs": [],
+   "data_refs": []
+  },
+  "pc_gamer": {
+   "strings": {
+    "ascii": [],
+    "utf16": []
+   },
+   "rtti": [],
+   "vtables": [],
+   "code_refs": [],
+   "data_refs": []
+  },
+  "steam_api": {
+   "strings": {
+    "ascii": [],
+    "utf16": []
+   },
+   "rtti": [],
+   "vtables": [],
+   "code_refs": [],
+   "data_refs": []
+  },
+  "SteamNetworking": {
+   "strings": {
+    "ascii": [],
+    "utf16": []
+   },
+   "rtti": [],
+   "vtables": [],
+   "code_refs": [],
+   "data_refs": []
+  }
+ },
+ "rtti": [
+  {
+   "rva": 29720096,
+   "name": ".?AVtype_info@@",
+   "section": ".rdata"
+  },
+  {
+   "rva": 37898288,
+   "name": ".?AVtype_info@@",
+   "section": ".data"
+  },
+  {
+   "rva": 37898592,
+   "name": ".?AV?$_Ref_count_obj2@VOpusAudioDecoder_c@d11@@",
+   "section": ".data"
+  },
+  {
+   "rva": 37898672,
+   "name": ".?AV?$_Ref_count_obj2@VNullAudioDecoder_c@d11@@",
+   "section": ".data"
+  },
+  {
+   "rva": 37898752,
+   "name": ".?AV?$_Func_impl_no_alloc@V<lambda_598bdbe550b1734bb0a5ac4161aeab44>@@",
+   "section": ".data"
+  },
+  {
+   "rva": 37899200,
+   "name": ".?AV?$_Ref_count_obj2@VManualResetEvent_c@d11@@",
+   "section": ".data"
+  },
+  {
+   "rva": 37899472,
+   "name": ".?AV?$basic_ostringstream@DU?$char_traits@D@std@@",
+   "section": ".data"
+  },
+  {
+   "rva": 37899568,
+   "name": ".?AV?$codecvt_utf8_utf16@_W$0BAPPPP@$0A@@",
+   "section": ".data"
+  },
+  {
+   "rva": 37899632,
+   "name": ".?AV?$wstring_convert@V?$codecvt_utf8_utf16@_W$0BAPPPP@$0A@@",
+   "section": ".data"
+  },
+  {
+   "rva": 37902704,
+   "name": ".?AV?$_Func_impl_no_alloc@V<lambda_3d8ab28db7dc62d44cc49eb2f9212a67>@@",
+   "section": ".data"
+  },
+  {
+   "rva": 37902816,
+   "name": ".?AV?$_Func_impl_no_alloc@V<lambda_ac8cb09f24678d1643727a0a01e77ef6>@@",
+   "section": ".data"
+  },
+  {
+   "rva": 37903632,
+   "name": ".?AV?$_Func_impl_no_alloc@V<lambda_ba67a89591a91d07d464097f47aaba70>@@",
+   "section": ".data"
+  },
+  {
+   "rva": 37903744,
+   "name": ".?AV?$_Func_impl_no_alloc@V<lambda_a6afd9b839a6ba0ea33ab01beb3e05b7>@@",
+   "section": ".data"
+  },
+  {
+   "rva": 37903976,
+   "name": ".?AV?$_Func_base@X$$V@std@@",
+   "section": ".data"
+  },
+  {
+   "rva": 37907304,
+   "name": ".?AV_Ref_count_base@std@@",
+   "section": ".data"
+  },
+  {
+   "rva": 37907360,
+   "name": ".?AV?$_Ref_count_obj2@UEncodedData_s@AudioDecoderHelper_c@rage@@",
+   "section": ".data"
+  },
+  {
+   "rva": 37907952,
+   "name": ".?AV?$basic_ostream@DU?$char_traits@D@std@@",
+   "section": ".data"
+  },
+  {
+   "rva": 37908032,
+   "name": ".?AV?$basic_iostream@DU?$char_traits@D@std@@",
+   "section": ".data"
+  },
+  {
+   "rva": 37908104,
+   "name": ".?AVios_base@std@@",
+   "section": ".data"
+  },
+  {
+   "rva": 37908144,
+   "name": ".?AV?$basic_istream@DU?$char_traits@D@std@@",
+   "section": ".data"
+  },
+  {
+   "rva": 37908216,
+   "name": ".?AV?$basic_ios@DU?$char_traits@D@std@@",
+   "section": ".data"
+  },
+  {
+   "rva": 37908280,
+   "name": ".?AV?$_Iosb@H@std@@",
+   "section": ".data"
+  },
+  {
+   "rva": 37908320,
+   "name": ".?AV?$basic_streambuf@DU?$char_traits@D@std@@",
+   "section": ".data"
+  },
+  {
+   "rva": 37908400,
+   "name": ".?AV?$basic_stringstream@DU?$char_traits@D@std@@",
+   "section": ".data"
+  },
+  {
+   "rva": 37908496,
+   "name": ".?AV?$basic_stringbuf@DU?$char_traits@D@std@@",
+   "section": ".data"
+  },
+  {
+   "rva": 37914808,
+   "name": ".?AV?$_Func_base@HH@std@@",
+   "section": ".data"
+  },
+  {
+   "rva": 37914856,
+   "name": ".?AV?$_Func_impl_no_alloc@P6AHH@ZHH@std@@",
+   "section": ".data"
+  },
+  {
+   "rva": 37917808,
+   "name": ".?AV?$_Func_impl_no_alloc@V<lambda_c726bf9217d8cf1ba4dd76ee7315503c>@@",
+   "section": ".data"
+  },
+  {
+   "rva": 37918000,
+   "name": ".?AV?$_Func_base@XPEBD@std@@",
+   "section": ".data"
+  },
+  {
+   "rva": 38102448,
+   "name": ".?AV?$wstring_convert@V?$codecvt_utf8@_W$0BAPPPP@$0A@@",
+   "section": ".data"
+  },
+  {
+   "rva": 38102568,
+   "name": ".?AV?$codecvt_utf8@_W$0BAPPPP@$0A@@",
+   "section": ".data"
+  },
+  {
+   "rva": 38102632,
+   "name": ".?AV?$codecvt@_WDU_Mbstatet@@",
+   "section": ".data"
+  },
+  {
+   "rva": 38102688,
+   "name": ".?AVruntime_error@std@@",
+   "section": ".data"
+  },
+  {
+   "rva": 38102728,
+   "name": ".?AVrange_error@std@@",
+   "section": ".data"
+  },
+  {
+   "rva": 38102768,
+   "name": ".?AVfacet@locale@std@@",
+   "section": ".data"
+  },
+  {
+   "rva": 38102808,
+   "name": ".?AU_Crt_new_delete@std@@",
+   "section": ".data"
+  },
+  {
+   "rva": 38102856,
+   "name": ".?AVcodecvt_base@std@@",
+   "section": ".data"
+  },
+  {
+   "rva": 38102896,
+   "name": ".?AV_Facet_base@std@@",
+   "section": ".data"
+  },
+  {
+   "rva": 38108368,
+   "name": ".?AV?$_Ref_count_obj2@U_Dir_enum_impl@filesystem@std@@",
+   "section": ".data"
+  },
+  {
+   "rva": 38108448,
+   "name": ".?AVfilesystem_error@filesystem@std@@",
+   "section": ".data"
+  },
+  {
+   "rva": 38108504,
+   "name": ".?AVerror_category@std@@",
+   "section": ".data"
+  },
+  {
+   "rva": 38108552,
+   "name": ".?AV_System_error@std@@",
+   "section": ".data"
+  },
+  {
+   "rva": 38108592,
+   "name": ".?AVsystem_error@std@@",
+   "section": ".data"
+  },
+  {
+   "rva": 38108632,
+   "name": ".?AV_Generic_error_category@std@@",
+   "section": ".data"
+  },
+  {
+   "rva": 38108688,
+   "name": ".?AV_System_error_category@std@@",
+   "section": ".data"
+  },
+  {
+   "rva": 38108752,
+   "name": ".?AV?$basic_stringbuf@_WU?$char_traits@_W@std@@",
+   "section": ".data"
+  },
+  {
+   "rva": 38108848,
+   "name": ".?AV?$basic_streambuf@_WU?$char_traits@_W@std@@",
+   "section": ".data"
+  },
+  {
+   "rva": 38108928,
+   "name": ".?AV?$basic_stringstream@_WU?$char_traits@_W@std@@",
+   "section": ".data"
+  },
+  {
+   "rva": 38109024,
+   "name": ".?AV?$basic_ios@_WU?$char_traits@_W@std@@",
+   "section": ".data"
+  },
+  {
+   "rva": 38109088,
+   "name": ".?AV?$basic_istream@_WU?$char_traits@_W@std@@",
+   "section": ".data"
+  },
+  {
+   "rva": 38109168,
+   "name": ".?AV?$basic_ostream@_WU?$char_traits@_W@std@@",
+   "section": ".data"
+  },
+  {
+   "rva": 38109248,
+   "name": ".?AV?$basic_iostream@_WU?$char_traits@_W@std@@",
+   "section": ".data"
+  },
+  {
+   "rva": 38120432,
+   "name": ".?AV?$_Func_impl_no_alloc@P6AXW4SaveDataResult_e@d11@@",
+   "section": ".data"
+  },
+  {
+   "rva": 38120624,
+   "name": ".?AV?$_Func_base@XW4SaveDataResult_e@d11@@",
+   "section": ".data"
+  },
+  {
+   "rva": 38124352,
+   "name": ".?AV?$_Func_impl_no_alloc@V<lambda_14784545477295c6deda968b7c13baa6>@@",
+   "section": ".data"
+  },
+  {
+   "rva": 38124464,
+   "name": ".?AV?$_Func_impl_no_alloc@V<lambda_ed2db5c6a27ce3de206819b8859485a7>@@",
+   "section": ".data"
+  },
+  {
+   "rva": 38124576,
+   "name": ".?AV?$_Func_impl_no_alloc@V<lambda_9a4ab517d3d8ffef6583596ceac377a4>@@",
+   "section": ".data"
+  },
+  {
+   "rva": 38124688,
+   "name": ".?AV?$_Func_impl_no_alloc@V<lambda_02c70646a33d145983e359f7edb7032c>@@",
+   "section": ".data"
+  }
+ ]
+}

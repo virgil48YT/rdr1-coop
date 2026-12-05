@@ -1,0 +1,41 @@
+# build output
+build/
+out/
+*.asi
+*.exe
+*.dll
+*.lib
+*.pdb
+*.obj
+*.ilk
+*.exp
+
+# cmake / visual studio
+CMakeCache.txt
+CMakeFiles/
+cmake_install.cmake
+CTestTestfile.cmake
+*.vcxproj
+*.vcxproj.filters
+*.sln
+.vs/
+x64/
+Release/
+Debug/
+RelWithDebInfo/
+MinSizeRel/
+
+# vendored dependencies (fetch them, do not vendor)
+third_party/
+
+# runtime artifacts
+*.log
+*.ini
+*.dmp
+*.rar
+*.zip
+CrashDumps/
+
+# python
+__pycache__/
+*.pyc
