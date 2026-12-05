@@ -40,6 +40,10 @@ Working:
   publishes nearby actors enumerated by `worldGetAllActors` every 400 ms (55 m interest radius,
   at most 24 actors). The peer creates AI-suppressed replicas and interpolates their poses.
   Disabled by default; enable with `Npcs=1` in the same `[Sync]` section.
+* **toggleable prop deltas** — the world authority scans a 55 m volume every 500 ms and sends
+  only moved props (up to 24 per scan); the peer matches them by model and original world
+  position, then interpolates their transform. This requires the same world props to be streamed
+  on both clients; it does not spawn missing objects. Disabled by default; enable with `Props=1`.
 * **reliable events** — shots, death, normalized health and damage updates are resent every 120 ms
   until acknowledged in the peer's next snapshot (at most 6 attempts).
 * position, heading, gait, aim, weapon, frozen state, name tags, friend blips, HUD
@@ -130,6 +134,7 @@ disabled by default; add:
 [Sync]
 Doors=1
 Npcs=1
+Props=1
 ```
 
 ## Layout

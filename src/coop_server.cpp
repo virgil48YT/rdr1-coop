@@ -322,6 +322,19 @@ private:
             }
             return;
         }
+        if (data.kind == Message::Prop) {
+            confirm(*peer, now);
+            if (peer == peers_.data()) {
+                auto& target = peers_[1];
+                if (target.confirmed) {
+                    MessageData relay = data;
+                    relay.guest = target.guest;
+                    relay.host = target.challenge;
+                    send(target, relay);
+                }
+            }
+            return;
+        }
         if (data.kind == Message::State) {
             if (!data.count) return;
             if (peer->count && !newer(data.samples[data.count - 1].tick,
@@ -491,6 +504,28 @@ int test(bool solo) {
         server.tick(4200);
         first.poll(4201, left);
         if (!first.takeNpcs().empty()) return 12;
+        PropSnapshot prop{};
+        prop.id = 0x2301;
+        prop.model[0] = 'x';
+        prop.origin = {-17.f, 1.f, 8.f};
+        prop.position = {-16.5f, 1.f, 8.f};
+        prop.orientation = {0.f, 90.f, 0.f};
+        prop.flags = 1;
+        first.submitProps(std::span<const PropSnapshot>(&prop, 1));
+        bool propRelayed{};
+        for (u64 now = 4300; now < 4900 && !propRelayed; now += 33) {
+            first.poll(now, left);
+            second.poll(now, right);
+            server.tick(now);
+            for (const auto& receivedProp : second.takeProps())
+                if (receivedProp.sample.id == prop.id &&
+                    receivedProp.sample.model == prop.model &&
+                    receivedProp.sample.position == prop.position &&
+                    receivedProp.sample.flags == prop.flags)
+                    propRelayed = true;
+            Sleep(1);
+        }
+        if (!propRelayed) return 13;
     }
     return 0;
 }

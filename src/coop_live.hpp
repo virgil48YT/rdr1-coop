@@ -10,14 +10,18 @@ inline constexpr u16 Port = 27015;
 inline constexpr u64 ConnectTimeoutMs = 8000;
 inline constexpr u32 TargetBuild = 49788435;
 inline constexpr u32 Magic = 0x31434452;
+// v7 adds moved-prop state to v6 NPC snapshots.
 // v6 adds host-authoritative nearby NPC snapshots to v5 door sync.
 // v5 adds reliable door-state deltas to v4 mount and host-world sync.
 // v4 adds mount state and host World messages to v3 state batches.
 // v3 adds challenge-bound heartbeats and reliable health/damage events to v2.
-inline constexpr u16 Version = 6;
+inline constexpr u16 Version = 7;
 inline constexpr u8 SnapshotsPerPacket = 3;
 inline constexpr u8 NpcsPerPacket = 8;
 inline constexpr u64 NpcSendIntervalMs = 400;
+inline constexpr u8 PropsPerPacket = 3;
+inline constexpr u8 PropModelNameBytes = 96;
+inline constexpr u64 PropSendIntervalMs = 500;
 inline constexpr u64 StateSendIntervalMs = SenderTickIntervalMs; // 34 ms, about 29.4 Hz
 inline constexpr u64 HeartbeatIntervalMs = 1000;
 // Four snapshots behind (133 ms at 30 Hz). 100 ms survived a clean LAN, but
@@ -31,7 +35,7 @@ inline constexpr unsigned DoorAttempts = 6;
 inline constexpr u64 WorldSendIntervalMs = 1000;
 inline constexpr unsigned EventAttempts = 6;
 enum class Message : u8 {
-    Hello = 1, Welcome, Spawn, State, Event, Heartbeat, World, Door, Npc
+    Hello = 1, Welcome, Spawn, State, Event, Heartbeat, World, Door, Npc, Prop
 };
 enum class Mode { Offline, Host, Guest };
 struct Character {
@@ -110,6 +114,16 @@ struct ReceivedNpc {
     NpcSnapshot sample{};
     u64 receivedAt{};
 };
+struct PropSnapshot {
+    Entity id{};
+    std::array<char, PropModelNameBytes> model{};
+    Vec origin{}, position{}, orientation{};
+    u8 flags{}; // bit 0: moved from origin
+};
+struct ReceivedProp {
+    PropSnapshot sample{};
+    u64 receivedAt{};
+};
 struct MessageData {
     Message kind{};
     u64 guest{}, host{};
@@ -122,6 +136,8 @@ struct MessageData {
     DoorDelta door{};
     std::array<NpcSnapshot, NpcsPerPacket> npcs{};
     u8 npcCount{};
+    std::array<PropSnapshot, PropsPerPacket> props{};
+    u8 propCount{};
 };
 
 inline bool knownWeapon(i16 value) {
@@ -221,6 +237,30 @@ inline std::optional<Datagram> encode(const MessageData& data) {
             writer.put(npc.healthPermille, 2);
             writer.put(npc.flags, 1);
             for (auto byte : snapshot->view().subspan(HeaderBytes + 1)) writer.put(byte, 1);
+        }
+    } else if (data.kind == Message::Prop) {
+        if (!data.guest || !data.host || !data.serial || !data.propCount ||
+            data.propCount > PropsPerPacket) return {};
+        writer.put(data.propCount, 1);
+        for (u8 i = 0; i < data.propCount; ++i) {
+            const auto& prop = data.props[i];
+            bool terminated{};
+            for (char character : prop.model) {
+                if (!character) terminated = true;
+                else if (terminated || static_cast<unsigned char>(character) < 32) return {};
+            }
+            if (!prop.id || !terminated || !prop.model[0] || (prop.flags & ~1u)) return {};
+            for (u8 previous = 0; previous < i; ++previous)
+                if (data.props[previous].id == prop.id) return {};
+            for (const auto* vector : {&prop.origin, &prop.position, &prop.orientation}) {
+                for (const auto coordinate : *vector) {
+                    if (!std::isfinite(coordinate) || std::abs(coordinate) > 1048600.f) return {};
+                    writer.put(std::bit_cast<u32>(coordinate), 4);
+                }
+            }
+            writer.put(prop.id, 4);
+            for (const auto character : prop.model) writer.put(static_cast<u8>(character), 1);
+            writer.put(prop.flags, 1);
         }
     }
     return writer.packet;
@@ -334,6 +374,37 @@ inline std::optional<MessageData> decode(std::span<const u8> bytes) {
             data.npcCount = count;
             break;
         }
+        case Message::Prop: {
+            if (!data.host || !data.serial || reader.bytes.empty()) return {};
+            const auto count = reader.scalar<u8>();
+            constexpr std::size_t PropBytes = 4 + PropModelNameBytes + 3 * 3 * 4 + 1;
+            if (!count || count > PropsPerPacket ||
+                reader.bytes.size() != std::size_t(count) * PropBytes) return {};
+            for (u8 i = 0; i < count; ++i) {
+                auto& prop = data.props[i];
+                for (auto* vector : {&prop.origin, &prop.position, &prop.orientation}) {
+                    for (auto& coordinate : *vector) {
+                        coordinate = reader.scalar<float>();
+                        if (!std::isfinite(coordinate) || std::abs(coordinate) > 1048600.f)
+                            return {};
+                    }
+                }
+                prop.id = reader.scalar<u32>();
+                bool terminated{};
+                for (auto& character : prop.model) {
+                    character = reader.scalar<char>();
+                    if (!character) terminated = true;
+                    else if (terminated || static_cast<unsigned char>(character) < 32)
+                        return {};
+                }
+                prop.flags = reader.scalar<u8>();
+                if (!prop.id || !prop.model[0] || !terminated || (prop.flags & ~1u)) return {};
+                for (u8 previous = 0; previous < i; ++previous)
+                    if (data.props[previous].id == prop.id) return {};
+            }
+            data.propCount = count;
+            break;
+        }
         case Message::Event: {
             if (!data.host || reader.bytes.size() != 9) return {};
             data.event.id = reader.scalar<u32>();
@@ -393,6 +464,8 @@ public:
     std::vector<DoorDelta> takeDoors();
     void submitNpcs(std::span<const NpcSnapshot> samples);
     std::vector<ReceivedNpc> takeNpcs();
+    void submitProps(std::span<const PropSnapshot> samples);
+    std::vector<ReceivedProp> takeProps();
     // Host world state. Publish is throttled to one message a second by the
     // transport; the receiver keeps the newest one it decoded.
     void submitWorld(const WorldState& state);

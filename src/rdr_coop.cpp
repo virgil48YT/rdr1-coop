@@ -97,6 +97,14 @@ constexpr UINT64 DoorOpening = 0x52BB0836, SetDoorLock = 0x184924E2;
 constexpr UINT64 OpenDoorDirection = 0xAACB4435, SetDoorCurrentSpeed = 0x5BCFC899;
 constexpr UINT64 CloseDoorFast = 0xFEEC0767;
 constexpr UINT64 KillActor = 0x8B08ECA2;
+constexpr UINT64 CreateVolumeInLayout = 0xA17311E4, IsVolumeValid = 0xBC33CEB5;
+constexpr UINT64 DestroyVolume = 0x8CAB944F, CreateObjectSet = 0x921B5F2B;
+constexpr UINT64 IsObjectSetValid = 0x552189FD, GetObjectSetSize = 0xE09DE8A0;
+constexpr UINT64 GetIndexedObjectInObjectSet = 0x50D39153, DestroyObjectSet = 0x3A71A589;
+constexpr UINT64 LocatePhysInsts = 0xC5E372BC, GetObjectModelName = 0x5C4262F9;
+constexpr UINT64 GetObjectPosition = 0x31201B4C, GetObjectOrientation = 0x27B7D6D6;
+constexpr UINT64 SetObjectPosition = 0xC5D796F8, SetObjectOrientation = 0xC8A4EE74;
+constexpr UINT64 CreateProp = 0xE351587D;
 }
 
 bool valid(Actor actor) { return actor && native<BOOL>(N::ActorValid, actor); }
@@ -1101,6 +1109,259 @@ private:
     u64 nextScan_{};
 };
 
+class PropSynchronizer {
+public:
+    void reset() {
+        for (auto& [id, prop] : replicas_) {
+            (void)id;
+            setPosition(prop.object, prop.localPosition);
+            setOrientation(prop.object, prop.localOrientation);
+        }
+        replicas_.clear();
+        sources_.clear();
+        if (layout_ && native<BOOL>(N::ObjectValid, layout_))
+            native<void>(N::DestroyLayout, layout_);
+        layout_ = 0;
+        nextScan_ = 0;
+    }
+
+    void update(bool enabled, Actor local, u64 now, UdpSession& network) {
+        const auto generation = network.generation();
+        if (generation_ && generation != generation_) reset();
+        generation_ = generation;
+        if (!enabled) {
+            if (!replicas_.empty()) reset();
+            network.takeProps();
+            return;
+        }
+        if (network.worldAuthority()) {
+            publish(local, now, network);
+            return;
+        }
+        const bool hasCenter = local && valid(local);
+        const auto center = hasCenter ? position(local) : Vector3{};
+        for (const auto& received : network.takeProps()) {
+            const auto& sample = received.sample;
+            if (hasCenter && finite(center) &&
+                distanceSquared(center, nativeVector(sample.position)) > 120.f * 120.f)
+                continue;
+            auto found = replicas_.find(sample.id);
+            if (found != replicas_.end() && !native<BOOL>(N::ObjectValid, found->second.object)) {
+                replicas_.erase(found);
+                found = replicas_.end();
+            }
+            if (found == replicas_.end()) {
+                const int object = findObject(sample.origin, sample.model);
+                if (!object) continue;
+                PropReplica replica{};
+                replica.object = object;
+                replica.localPosition = vector(readVector(N::GetObjectPosition, object));
+                replica.localOrientation = vector(readVector(N::GetObjectOrientation, object));
+                replica.startPosition = replica.localPosition;
+                replica.startOrientation = replica.localOrientation;
+                found = replicas_.emplace(sample.id, replica).first;
+            }
+            auto& replica = found->second;
+            const auto current = vector(readVector(N::GetObjectPosition, replica.object));
+            const auto currentOrientation =
+                vector(readVector(N::GetObjectOrientation, replica.object));
+            replica.startPosition = current;
+            replica.startOrientation = currentOrientation;
+            replica.targetPosition = (sample.flags & 1u) ? sample.position : sample.origin;
+            replica.targetOrientation = sample.orientation;
+            replica.startedAt = received.receivedAt;
+            replica.blending = true;
+            replica.hold = (sample.flags & 1u) != 0;
+        }
+
+        for (auto it = replicas_.begin(); it != replicas_.end();) {
+            auto& replica = it->second;
+            if (!native<BOOL>(N::ObjectValid, replica.object)) {
+                it = replicas_.erase(it);
+                continue;
+            }
+            if (!replica.hold && !replica.blending) {
+                ++it;
+                continue;
+            }
+            const float amount = static_cast<float>(std::clamp(
+                double(now - replica.startedAt) / PropSendIntervalMs, 0.0, 1.0));
+            Vec position{}, orientation{};
+            for (std::size_t axis = 0; axis < 3; ++axis) {
+                position[axis] = std::lerp(replica.startPosition[axis],
+                                            replica.targetPosition[axis], amount);
+                const float delta = std::remainder(replica.targetOrientation[axis] -
+                                                    replica.startOrientation[axis], 360.f);
+                orientation[axis] = replica.startOrientation[axis] + delta * amount;
+            }
+            setPosition(replica.object, position);
+            setOrientation(replica.object, orientation);
+            if (amount >= 1.f && !replica.hold) replica.blending = false;
+            ++it;
+        }
+    }
+
+private:
+    struct Query {
+        int volume{}, objectSet{};
+        ~Query() {
+            if (volume && native<BOOL>(N::IsVolumeValid, volume))
+                native<void>(N::DestroyVolume, volume);
+            if (objectSet && native<BOOL>(N::IsObjectSetValid, objectSet))
+                native<void>(N::DestroyObjectSet, objectSet);
+        }
+        Query() = default;
+        Query(const Query&) = delete;
+        Query& operator=(const Query&) = delete;
+    };
+    struct SourceProp {
+        std::array<char, PropModelNameBytes> model{};
+        Vec origin{}, originalOrientation{};
+        u64 lastSeen{}, restoreUntil{};
+        bool moved{};
+    };
+    struct PropReplica {
+        int object{};
+        Vec localPosition{}, localOrientation{};
+        Vec startPosition{}, startOrientation{};
+        Vec targetPosition{}, targetOrientation{};
+        u64 startedAt{};
+        bool blending{}, hold{};
+    };
+
+    static Vec vector(Vector3 value) { return {value.x, value.y, value.z}; }
+    static Vector3 nativeVector(const Vec& value) { return {value[0], value[1], value[2]}; }
+
+    static void setPosition(int object, const Vec& position) {
+        if (object && native<BOOL>(N::ObjectValid, object))
+            native<int>(N::SetObjectPosition, object, Vector2{position[0], position[1]},
+                        position[2]);
+    }
+
+    static void setOrientation(int object, const Vec& orientation) {
+        if (object && native<BOOL>(N::ObjectValid, object))
+            native<int>(N::SetObjectOrientation, object, Vector2{orientation[0], orientation[1]},
+                        orientation[2]);
+    }
+
+    bool ensureLayout() {
+        if (layout_ && native<BOOL>(N::ObjectValid, layout_)) return true;
+        layout_ = native<Layout>(N::CreateLayout, "RDRCoopPropSyncLayout");
+        return layout_ != 0;
+    }
+
+    bool openQuery(Query& query, const Vec& center, const Vec& extents) {
+        if (!ensureLayout()) return false;
+        const auto shape = std::bit_cast<float>(u32{2});
+        query.volume = native<int>(N::CreateVolumeInLayout, layout_, "RDRCoopPropVolume",
+            shape, center[0], center[1], center[2], 0.f, 0.f, 0.f,
+            extents[0], extents[1], extents[2]);
+        if (!query.volume || !native<BOOL>(N::IsVolumeValid, query.volume)) return false;
+        query.objectSet = native<int>(N::CreateObjectSet, "RDRCoopPropSet", layout_, -1, TRUE);
+        if (!query.objectSet || !native<BOOL>(N::IsObjectSetValid, query.objectSet)) return false;
+        native<int>(N::LocatePhysInsts, query.objectSet, query.volume, "", 1);
+        return true;
+    }
+
+    static bool modelName(int object, std::array<char, PropModelNameBytes>& output) {
+        const char* name = native<const char*>(N::GetObjectModelName, object);
+        if (!name || !name[0]) return false;
+        std::size_t length{};
+        while (length < output.size() && name[length]) ++length;
+        if (!length || length == output.size()) return false;
+        output.fill(0);
+        std::copy_n(name, length, output.begin());
+        return true;
+    }
+
+    int findObject(const Vec& origin, const std::array<char, PropModelNameBytes>& model) {
+        Query query;
+        if (!openQuery(query, origin, {10.f, 10.f, 10.f})) return 0;
+        const int count = std::clamp(native<int>(N::GetObjectSetSize, query.objectSet), 0, 512);
+        for (int i = 0; i < count; ++i) {
+            const int object = native<int>(N::GetIndexedObjectInObjectSet, i, query.objectSet);
+            if (!object || !native<BOOL>(N::ObjectValid, object)) continue;
+            std::array<char, PropModelNameBytes> objectModel{};
+            if (!modelName(object, objectModel) || objectModel != model) continue;
+            const auto point = readVector(N::GetObjectPosition, object);
+            if (finite(point) && distanceSquared(point, nativeVector(origin)) <= 100.f)
+                return object;
+        }
+        return 0;
+    }
+
+    void publish(Actor local, u64 now, UdpSession& network) {
+        if (!local || !valid(local) || now < nextScan_) return;
+        nextScan_ = now + PropSendIntervalMs;
+        const auto center = position(local);
+        if (!finite(center)) return;
+        Query query;
+        const Vec centerVec = vector(center);
+        if (!openQuery(query, centerVec, {55.f, 20.f, 55.f})) return;
+        const int count = std::clamp(native<int>(N::GetObjectSetSize, query.objectSet), 0, 512);
+        std::vector<std::pair<float, PropSnapshot>> nearby;
+        nearby.reserve(24);
+        for (int i = 0; i < count; ++i) {
+            const int object = native<int>(N::GetIndexedObjectInObjectSet, i, query.objectSet);
+            if (!object || !native<BOOL>(N::ObjectValid, object)) continue;
+            std::array<char, PropModelNameBytes> model{};
+            if (!modelName(object, model)) continue;
+            const auto point = readVector(N::GetObjectPosition, object);
+            const auto rotation = readVector(N::GetObjectOrientation, object);
+            if (!finite(point) || !finite(rotation)) continue;
+            const auto current = vector(point);
+            const auto currentOrientation = vector(rotation);
+            const float distance = distanceSquared(point, center);
+            const Entity id = static_cast<Entity>(object);
+            auto [entry, inserted] = sources_.try_emplace(id);
+            auto& source = entry->second;
+            if (inserted || source.model != model) {
+                source = SourceProp{model, current, currentOrientation, now, 0, false};
+                continue;
+            }
+            source.lastSeen = now;
+            const bool positionChanged =
+                distanceSquared(point, nativeVector(source.origin)) > 0.0625f;
+            bool orientationChanged{};
+            for (std::size_t axis = 0; axis < 3; ++axis)
+                orientationChanged |= std::abs(std::remainder(
+                    currentOrientation[axis] - source.originalOrientation[axis], 360.f)) > 3.f;
+            const bool moved = positionChanged || orientationChanged;
+            if (!moved && !source.moved && now >= source.restoreUntil) continue;
+            PropSnapshot sample{};
+            sample.id = id;
+            sample.model = source.model;
+            sample.origin = source.origin;
+            sample.position = moved ? current : source.origin;
+            sample.orientation = moved ? currentOrientation : source.originalOrientation;
+            if (moved) {
+                sample.flags = 1;
+                source.moved = true;
+                source.restoreUntil = 0;
+            } else {
+                source.moved = false;
+                if (!source.restoreUntil) source.restoreUntil = now + 2000;
+            }
+            nearby.emplace_back(distance, sample);
+        }
+        std::erase_if(sources_, [now](const auto& entry) {
+            return now - entry.second.lastSeen > 10000;
+        });
+        std::sort(nearby.begin(), nearby.end(),
+                  [](const auto& a, const auto& b) { return a.first < b.first; });
+        std::array<PropSnapshot, 24> samples{};
+        const auto countToSend = std::min(samples.size(), nearby.size());
+        for (std::size_t i = 0; i < countToSend; ++i) samples[i] = nearby[i].second;
+        network.submitProps({samples.data(), countToSend});
+    }
+
+    std::unordered_map<Entity, SourceProp> sources_;
+    std::unordered_map<Entity, PropReplica> replicas_;
+    Layout layout_{};
+    u64 nextScan_{};
+    u32 generation_{};
+};
+
 struct LocalAttachment {
     Actor mount{};
     i16 model{NoMount};
@@ -1204,8 +1465,10 @@ public:
         server_ = validSessionAddress(server.data()) ? server.data() : "127.0.0.1";
         doorSyncEnabled_ = GetPrivateProfileIntA("Sync", "Doors", 0, ini_.c_str()) != 0;
         npcSyncEnabled_ = GetPrivateProfileIntA("Sync", "Npcs", 0, ini_.c_str()) != 0;
+        propSyncEnabled_ = GetPrivateProfileIntA("Sync", "Props", 0, ini_.c_str()) != 0;
         if (doorSyncEnabled_) log(log_, "Door sync enabled by RDRCoop.ini");
         if (npcSyncEnabled_) log(log_, "Host-authoritative NPC sync enabled by RDRCoop.ini");
+        if (propSyncEnabled_) log(log_, "Host-authoritative prop sync enabled by RDRCoop.ini");
         log(log_, "Activated ScriptHook callback on target build %lu",
             static_cast<unsigned long>(TargetBuild));
     }
@@ -1239,6 +1502,7 @@ public:
             if (local != lastLocal_) {
                 doors_.reset();
                 npcs_.reset();
+                props_.reset();
             }
             lastLocal_ = local;
             if (local) {
@@ -1261,6 +1525,7 @@ public:
             network_.takeDoors();
         }
         npcs_.update(npcSyncEnabled_, local, now, network_, log_);
+        props_.update(propSyncEnabled_, local, now, network_);
         for (const auto& event : network_.takeEvents()) handleEvent(event, local, now);
         applyPendingDamage(local);
         publishWorld(now);
@@ -1629,6 +1894,7 @@ private:
     MotionHistory mountHistory_;
     DoorSynchronizer doors_;
     NpcSynchronizer npcs_;
+    PropSynchronizer props_;
     LocalAttachment attachment_;
     std::optional<u32> serial_;
     Actor lastLocal_{};
@@ -1641,7 +1907,7 @@ private:
     u16 localHealth_{1000};
     u64 nextHealthAt_{}, nextShotEvent_{}, shotFlash_{}, nextShotLog_{};
     bool localDead_{}, localHealthKnown_{}, remoteHealthPending_{};
-    bool doorSyncEnabled_{}, npcSyncEnabled_{};
+    bool doorSyncEnabled_{}, npcSyncEnabled_{}, propSyncEnabled_{};
     u64 nextWorldSend_{}, nextWorldApply_{};
     int appliedWeather_{-1};
     std::size_t row_{};

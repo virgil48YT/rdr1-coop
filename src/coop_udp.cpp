@@ -48,6 +48,7 @@ struct UdpSession::State {
     u64 nextStateAt{};
     u64 nextWorldAt{}, worldAt{};
     u64 nextNpcAt{};
+    u64 nextPropAt{};
     std::optional<WorldState> pendingWorld, world;
     std::optional<u64> stateEpoch, lastStateSentAt;
     std::optional<u64> joinStarted;
@@ -89,6 +90,10 @@ struct UdpSession::State {
     std::vector<ReceivedNpc> npcInbox;
     u32 npcSerial{}, lastNpcSerial{};
     bool seenNpcSerial{};
+    std::vector<PropSnapshot> pendingProps;
+    std::vector<ReceivedProp> propInbox;
+    u32 propSerial{}, lastPropSerial{};
+    bool seenPropSerial{};
 
     void clearPeer(bool keepGuest = true) {
         const auto previousGuest = guest;
@@ -104,6 +109,7 @@ struct UdpSession::State {
         lastStateSentAt.reset();
         nextWorldAt = worldAt = 0;
         nextNpcAt = 0;
+        nextPropAt = 0;
         pendingWorld.reset();
         world.reset();
         serial = outTick = 0;
@@ -129,6 +135,10 @@ struct UdpSession::State {
         npcInbox.clear();
         npcSerial = lastNpcSerial = 0;
         seenNpcSerial = false;
+        pendingProps.clear();
+        propInbox.clear();
+        propSerial = lastPropSerial = 0;
+        seenPropSerial = false;
         ++generation;
     }
 
@@ -220,6 +230,16 @@ struct UdpSession::State {
             seenNpcSerial = true;
             for (u8 i = 0; i < data.npcCount; ++i)
                 npcInbox.push_back({data.npcs[i], now});
+            lastPacket = now;
+            return;
+        }
+        if (data.kind == Message::Prop) {
+            if (worldAuthority ||
+                (seenPropSerial && !newer(data.serial, lastPropSerial))) return;
+            lastPropSerial = data.serial;
+            seenPropSerial = true;
+            for (u8 i = 0; i < data.propCount; ++i)
+                propInbox.push_back({data.props[i], now});
             lastPacket = now;
             return;
         }
@@ -432,6 +452,23 @@ void UdpSession::poll(u64 now, const std::optional<Sample>& local) {
             }
             s.pendingNpcs.clear();
         }
+        if (!s.pendingProps.empty() && now >= s.nextPropAt) {
+            s.nextPropAt = now + PropSendIntervalMs;
+            for (std::size_t offset = 0; offset < s.pendingProps.size();
+                 offset += PropsPerPacket) {
+                MessageData props{};
+                props.kind = Message::Prop;
+                props.guest = s.guest;
+                props.host = s.host;
+                props.serial = ++s.propSerial;
+                props.propCount = static_cast<u8>(std::min<std::size_t>(
+                    PropsPerPacket, s.pendingProps.size() - offset));
+                for (u8 i = 0; i < props.propCount; ++i)
+                    props.props[i] = s.pendingProps[offset + i];
+                s.send(s.peer, props);
+            }
+            s.pendingProps.clear();
+        }
         for (auto it = s.outbox.begin(); it != s.outbox.end();) {
             if (now >= it->nextAt) {
                 if (it->attempts == 0) {
@@ -508,6 +545,20 @@ std::vector<ReceivedNpc> UdpSession::takeNpcs() {
     auto& s = *state_;
     std::vector<ReceivedNpc> samples;
     samples.swap(s.npcInbox);
+    return samples;
+}
+
+void UdpSession::submitProps(std::span<const PropSnapshot> samples) {
+    auto& s = *state_;
+    if (!s.worldAuthority || !s.connected) return;
+    const auto count = std::min<std::size_t>(samples.size(), 24);
+    s.pendingProps.assign(samples.begin(), samples.begin() + count);
+}
+
+std::vector<ReceivedProp> UdpSession::takeProps() {
+    auto& s = *state_;
+    std::vector<ReceivedProp> samples;
+    samples.swap(s.propInbox);
     return samples;
 }
 

@@ -133,7 +133,11 @@ resolves these signatures.
 
 | Native | Hash | Local registration VA | Declared signature |
 |---|---:|---:|---|
+| `CREATE_VOLUME_IN_LAYOUT` | `0xA17311E4` | `0x1402298DD` | `int(Any × 12)` |
+| `IS_VOLUME_VALID` | `0xBC33CEB5` | `0x14024BAEC` | `BOOL(Any)` |
+| `DESTROY_VOLUME` | `0x8CAB944F` | `0x140229B9D` | `void(Any)` |
 | `CREATE_OBJECTSET_IN_LAYOUT` | `0x921B5F2B` | `0x140229D29` | `int(Any, Any, Any, Any)` |
+| `IS_OBJECTSET_VALID` | `0x552189FD` | `0x140229D3F` | `BOOL(Any)` |
 | `LOCATE_PHYSINSTS_OF_PARTIAL_TYPE` | `0xC5E372BC` | `0x1406AE25F` | `int(Any, Any, Any, Any)` |
 | `GET_OBJECTSET_SIZE` | `0xE09DE8A0` | `0x140229D6B` | `int(Any)` |
 | `GET_OBJECT_FROM_OBJECTSET` | `0xBF680846` | `0x140229D81` | `Any(Any, Any)` |
@@ -154,6 +158,16 @@ then destroy the set. PC `passenger_camp.c` and `agaveviejo.c` call
 creates props with a model path, position, orientation, and final boolean.
 Together these verify volume-scoped physical-instance discovery and object-set
 iteration, not unrestricted enumeration of every world prop.
+
+The PC `dueling.c` calls to `CREATE_VOLUME_IN_LAYOUT` place the layout and name
+before the shape code, followed by position, rotation, and dimensions; the
+shape literal `2.802597E-45f` is the float representation of `2`. The bundled
+SDK/NativeDB expose this native as twelve `Any` slots, so the toggleable prop
+synchronizer invokes the verified hash with twelve scalar slots in that order:
+layout, name, shape, position XYZ, rotation XYZ, and dimensions XYZ. NativeDB
+and SDK do not provide stronger types for these slots. The implementation uses
+existing matching streamed objects only; it does not attempt to create a prop
+when no local match is found.
 
 ## Ragdoll, incapacitation, and death
 

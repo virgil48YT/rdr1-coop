@@ -129,6 +129,32 @@ bool npcCodecTest() {
     return !encode(message);
 }
 
+bool propCodecTest() {
+    MessageData message{};
+    message.kind = Message::Prop;
+    message.guest = 11;
+    message.host = 17;
+    message.serial = 1;
+    message.propCount = 1;
+    auto& prop = message.props[0];
+    prop.id = 47;
+    prop.model[0] = 'x';
+    prop.origin = {-125.5f, 4.f, 99.25f};
+    prop.position = {-124.5f, 4.f, 99.25f};
+    prop.orientation = {0.f, 90.f, 0.f};
+    prop.flags = 1;
+    const auto packet = encode(message);
+    const auto decoded = packet ? decode(packet->view()) : std::nullopt;
+    if (!decoded || decoded->propCount != 1 || decoded->props[0].id != prop.id ||
+        decoded->props[0].model != prop.model || decoded->props[0].origin != prop.origin ||
+        decoded->props[0].position != prop.position ||
+        decoded->props[0].orientation != prop.orientation ||
+        decoded->props[0].flags != prop.flags)
+        return false;
+    prop.model.fill('x');
+    return !encode(message);
+}
+
 int main() {
     if (!motionHistoryTest()) {
         std::cerr << "Motion history failed jitter, ordering, mount, teleport, or attachment checks\n";
@@ -141,6 +167,10 @@ int main() {
     if (!npcCodecTest()) {
         std::cerr << "NPC message codec validation failed\n";
         return 31;
+    }
+    if (!propCodecTest()) {
+        std::cerr << "Prop message codec validation failed\n";
+        return 32;
     }
 
     UdpSession host, guest, extra;
