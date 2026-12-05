@@ -14,12 +14,11 @@ using namespace coop::live;
 
 struct Peer {
     sockaddr_in address{};
-    u64 guest{}, challenge{}, lastSeen{}, poseAt{}, nextForwardAt{};
+    u64 guest{}, challenge{}, lastSeen{}, poseAt{};
     u32 inbound{}, outbound{}, lastEvent{};
     u64 received{};
     bool confirmed{};
     std::array<Sample, SnapshotsPerPacket> batch{};
-    std::vector<Sample> pendingSamples;
     u8 count{};
     Sample latest{};
     bool fresh{};
@@ -156,45 +155,12 @@ public:
         }
         for (std::size_t i = 0; i < peers_.size(); ++i) {
             auto& peer = peers_[i];
-            if (!peer.confirmed) continue;
-            auto& other = peers_[1 - i];
-            const auto fresh = [now](const Peer& p) {
-                return p.confirmed && p.count && now - p.poseAt < 950;
-            };
-            if (solo_) {
-                if (fresh(peer) && now >= nextSoloAt_) {
-                    nextSoloAt_ = now + StateSendIntervalMs;
-                    const auto bot = testPartner(peer.latest, patrol_, now, ++soloTick_);
-                    if (bot) forward(peer, {bot->pose.id, *bot});
-                }
-            } else if (fresh(other) && now >= peer.nextForwardAt) {
-                peer.nextForwardAt = now + StateSendIntervalMs;
-                const auto sendBatch = [&](std::span<const Sample> samples) {
-                    MessageData state{};
-                    state.kind = Message::State;
-                    state.guest = peer.guest;
-                    state.host = peer.challenge;
-                    state.serial = ++peer.outbound;
-                    state.ackEvent = peer.lastEvent;
-                    state.count = static_cast<u8>(samples.size());
-                    for (u8 s = 0; s < state.count; ++s) {
-                        state.samples[s] = samples[s];
-                        state.samples[s].pose.id = 1;
-                        state.samples[s].pose.flags &= static_cast<u16>(~TestPartner);
-                    }
-                    send(peer, state);
-                };
-                if (other.pendingSamples.empty()) {
-                    sendBatch({other.batch.data(), other.count});
-                } else {
-                    for (std::size_t offset = 0; offset < other.pendingSamples.size();) {
-                        const auto count = std::min<std::size_t>(
-                            SnapshotsPerPacket, other.pendingSamples.size() - offset);
-                        sendBatch({other.pendingSamples.data() + offset, count});
-                        offset += count;
-                    }
-                    other.pendingSamples.clear();
-                }
+            if (!solo_ || !peer.confirmed || !peer.count || now - peer.poseAt >= 950)
+                continue;
+            if (now >= nextSoloAt_) {
+                nextSoloAt_ = now + StateSendIntervalMs;
+                const auto bot = testPartner(peer.latest, patrol_, now, ++soloTick_);
+                if (bot) forward(peer, {bot->pose.id, *bot});
             }
         }
         if (verbose_ && now >= nextStats_) {
@@ -210,6 +176,25 @@ public:
     }
 
 private:
+    void relayState(Peer& source, const MessageData& data) {
+        const auto sourceIndex = static_cast<std::size_t>(&source - peers_.data());
+        auto& target = peers_[1 - sourceIndex];
+        if (!target.confirmed) return;
+        MessageData state{};
+        state.kind = Message::State;
+        state.guest = target.guest;
+        state.host = target.challenge;
+        state.serial = ++target.outbound;
+        state.ackEvent = target.lastEvent;
+        state.count = data.count;
+        for (u8 i = 0; i < data.count; ++i) {
+            state.samples[i] = data.samples[i];
+            state.samples[i].pose.id = 1;
+            state.samples[i].pose.flags &= static_cast<u16>(~TestPartner);
+        }
+        send(target, state);
+    }
+
     void forward(Peer& peer, const std::pair<Entity, Sample>& bot) {
         MessageData state{};
         state.kind = Message::State;
@@ -290,16 +275,6 @@ private:
                 peer->lastSeen = now;
                 return;
             }
-            auto newest = peer->count ? peer->batch[peer->count - 1].tick : 0;
-            bool hasNewest = peer->count != 0;
-            for (u8 i = 0; i < data.count; ++i) {
-                const auto& sample = data.samples[i];
-                if (!hasNewest || newer(sample.tick, newest)) {
-                    peer->pendingSamples.push_back(sample);
-                    newest = sample.tick;
-                    hasNewest = true;
-                }
-            }
             confirm(*peer, now);
             peer->batch = data.samples;
             peer->count = data.count;
@@ -308,6 +283,7 @@ private:
             peer->poseAt = now;
             peer->inbound = data.serial;
             peer->lastEvent = data.ackEvent;
+            relayState(*peer, data);
             return;
         }
         if (data.kind == Message::Event) {
@@ -381,7 +357,17 @@ int test(bool solo) {
         }
         first.poll(now, left);
         second.poll(now, right);
+        const auto firstTick = first.sentTick();
+        const auto secondTick = second.sentTick();
         server.tick(now);
+        first.poll(now + 1, left);
+        second.poll(now + 1, right);
+        if (!solo) {
+            if (first.sentTick() == firstTick && first.remote() &&
+                first.remote()->tick != secondTick) return 5;
+            if (second.sentTick() == secondTick && second.remote() &&
+                second.remote()->tick != firstTick) return 6;
+        }
         Sleep(1);
     }
     if (!first.remote() || first.remote()->pose.id != 1) return 2;

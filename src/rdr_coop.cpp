@@ -64,6 +64,8 @@ constexpr UINT64 Camera = 0x6B7677BF, CameraDirection = 0xBBD1078A, CameraPositi
 constexpr UINT64 UsingMouse = 0xFB46B5D6, RightMouse = 0x5598C970;
 constexpr UINT64 PadIndex = 0x524F6981, ButtonDown = 0xC3297B50;
 constexpr UINT64 AimAt = 0xAD3729AD, ClearTask = 0x16876A25, MoveTo = 0x8C574832;
+constexpr UINT64 TaskStandStill = 0x6F80965D, DisablePerception = 0x8BBB7B12;
+constexpr UINT64 SetWeaponReactions = 0x003D7C2F, SetWeaponReactionFlee = 0xBAF9D599;
 constexpr UINT64 WeaponInHand = 0xA4B2016D, HasWeapon = 0x0D47CFBD;
 constexpr UINT64 GiveWeapon = 0x6AA0EAF2, PutWeaponInHand = 0x8F4B473D, RemoveWeapon = 0xCB017277;
 constexpr UINT64 IsGold = 0x6DBD1DDB, SetGold = 0xAE44869D;
@@ -259,12 +261,18 @@ public:
                 dst = patrolGround(dst, actual.y);
                 const auto horizontal = std::hypot(actual.x - dst.x, actual.z - dst.z);
                 if (horizontal > 0.38f) {
+                    if (standing_) native<void>(N::ClearTask, actor_);
                     NativeVector destination(dst);
                     native<void>(N::MoveTo, actor_, destination.data(), 1);
                     moving_ = true;
-                } else if (moving_) {
-                    native<void>(N::ClearTask, actor_);
+                    standing_ = false;
+                } else {
+                    if (moving_) native<void>(N::ClearTask, actor_);
                     moving_ = false;
+                    if (!standing_) {
+                        native<void>(N::TaskStandStill, actor_, -1.f, 0, 0);
+                        standing_ = true;
+                    }
                 }
             }
             return;
@@ -300,6 +308,8 @@ public:
         if (snapped) {
             native<void>(N::ClearTask, actor_);
             moving_ = false;
+            standing_ = false;
+            nextMove_ = now;
             NativeVector destination(dst);
             native<void>(N::Teleport, actor_, destination.data(), FALSE, FALSE, FALSE);
             if (now >= nextSnapLog_) {
@@ -308,19 +318,31 @@ public:
                     moves ? 1 : 0, speed);
             }
         }
-        if ((moving_ && !moves) || (aiming_ && !aims))
+        if ((moving_ && !moves) || (aiming_ && !aims)) {
             native<void>(N::ClearTask, actor_);
+            moving_ = false;
+            standing_ = false;
+            nextMove_ = now;
+        }
         if (moves && (!moving_ || now >= nextMove_)) {
+            if (standing_) native<void>(N::ClearTask, actor_);
             NativeVector destination({dst.x + vx * 0.26f, dst.y, dst.z + vz * 0.26f});
             const int gait = crouch ? 1 : speed > 3.8f ? 3 : speed > 1.65f ? 2 : 1;
             native<void>(N::MoveTo, actor_, destination.data(), gait);
             nextMove_ = now + 140;
+            standing_ = false;
         } else if (!snapped && !moves && !aims && now >= nextMove_ &&
                    errorSquared > DriftDistance * DriftDistance) {
             // Close a standing gap by walking the last metre instead of snapping.
+            if (standing_) native<void>(N::ClearTask, actor_);
             NativeVector destination(dst);
             native<void>(N::MoveTo, actor_, destination.data(), 1);
             nextMove_ = now + 200;
+            standing_ = false;
+        } else if (!moves && (snapped || aims || errorSquared <= DriftDistance * DriftDistance) &&
+                   !standing_) {
+            native<void>(N::TaskStandStill, actor_, -1.f, 0, 0);
+            standing_ = true;
         }
         moving_ = moves;
 
@@ -375,6 +397,7 @@ private:
         model_ = variation_ = pendingModel_ = -1;
         weapon_ = NoWeapon;
         aiming_ = gold_ = moving_ = crouched_ = drawn_ = false;
+        standing_ = false;
         nextAim_ = nextEquip_ = nextMove_ = nextPosture_ = nextDraw_ = 0;
         lastHeading_ = NAN;
         lastRemoteHealth_ = 1000;
@@ -447,6 +470,13 @@ private:
         native<void>(N::AllowBump, actor_, FALSE);
         native<void>(N::SetDrawActor, actor_, TRUE);
         native<void>(N::SetHeading, actor_, heading, FALSE);
+        native<void>(N::ClearTask, actor_);
+        native<void>(N::DisablePerception, actor_);
+        native<void>(N::SetWeaponReactions, actor_, FALSE);
+        native<void>(N::SetWeaponReactionFlee, actor_, FALSE);
+        native<void>(N::TaskStandStill, actor_, -1.f, 0, 0);
+        moving_ = false;
+        standing_ = true;
         blip_ = native<Blip>(N::AddBlip, actor_, FriendBlip, 0.9f, 2, 0);
         if (blip_ && native<BOOL>(N::BlipValid, blip_)) native<void>(N::BlipName, blip_, tag);
         respawnAt_ = 0;
@@ -485,7 +515,7 @@ private:
     i16 model_{-1}, variation_{-1}, pendingModel_{-1};
     i16 reported_{-1};  // last ped whose clamped variation was logged
     i16 weapon_{NoWeapon};
-    bool alternate_{}, aiming_{}, gold_{}, moving_{}, crouched_{}, drawn_{};
+    bool alternate_{}, aiming_{}, gold_{}, moving_{}, standing_{}, crouched_{}, drawn_{};
     float lastHeading_{NAN};
     u64 requestAt_{}, retry_{}, nextAim_{}, nextEquip_{}, nextMove_{}, nextPosture_{}, nextDraw_{};
     u64 respawnAt_{}, nextDiag_{}, nextSnapLog_{};

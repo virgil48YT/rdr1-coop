@@ -20,6 +20,7 @@ public:
     static constexpr double MaximumExtrapolationMs = 125.0;
 
     bool push(u32 tick, const Pose& pose) {
+        if (wireLatest_ && !newer(tick, *wireLatest_)) return false;
         double expanded = static_cast<double>(tick);
         if (wireLatest_) {
             const auto delta = std::bit_cast<i32>(tick - *wireLatest_);

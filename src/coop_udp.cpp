@@ -46,6 +46,7 @@ struct UdpSession::State {
     int error{};
     u64 guest{}, host{}, lastPacket{}, nextHello{}, nextHeartbeatAt{}, receiveTime{};
     u64 nextStateAt{};
+    std::optional<u64> stateEpoch, lastStateSentAt;
     std::optional<u64> joinStarted;
     u32 serial{}, generation{};
 
@@ -53,6 +54,7 @@ struct UdpSession::State {
     std::array<Sample, SnapshotsPerPacket> outgoing{};
     u8 outgoingCount{};
     u32 outTick{};
+    bool hasOutTick{};
 
     // Incoming batch and the newest sample.
     std::array<Sample, SnapshotsPerPacket> batch{};
@@ -85,7 +87,10 @@ struct UdpSession::State {
             ? (keepGuest && previousGuest ? previousGuest : randomNonce()) : 0;
         host = 0;
         lastPacket = nextHello = nextHeartbeatAt = receiveTime = nextStateAt = 0;
+        stateEpoch.reset();
+        lastStateSentAt.reset();
         serial = outTick = 0;
+        hasOutTick = false;
         outgoingCount = batchCount = 0;
         outgoing = {};
         batch = {};
@@ -317,23 +322,35 @@ void UdpSession::poll(u64 now, const std::optional<Sample>& local) {
             s.nextHeartbeatAt = now + HeartbeatIntervalMs;
         }
         if (local && now >= s.nextStateAt) {
-            Sample stamped = *local;
-            stamped.tick = ++s.outTick;
-            if (s.outgoingCount < SnapshotsPerPacket) ++s.outgoingCount;
-            for (u8 i = 0; i + 1 < SnapshotsPerPacket; ++i)
-                s.outgoing[i] = s.outgoing[i + 1];
-            s.outgoing[SnapshotsPerPacket - 1] = stamped;
-            MessageData state{};
-            state.kind = Message::State;
-            state.guest = s.guest;
-            state.host = s.host;
-            state.serial = ++s.serial;
-            state.ackEvent = s.ackEvent;
-            state.count = s.outgoingCount;
-            for (u8 i = 0; i < s.outgoingCount; ++i)
-                state.samples[i] = s.outgoing[SnapshotsPerPacket - s.outgoingCount + i];
-            s.send(s.peer, state);
-            s.nextStateAt = now + StateSendIntervalMs;
+            if (!s.stateEpoch) s.stateEpoch = now;
+            const u64 elapsedTicks = (now - *s.stateEpoch) / StateSendIntervalMs;
+            const u32 tick = static_cast<u32>(elapsedTicks);
+            if (!s.hasOutTick || newer(tick, s.outTick)) {
+                Sample stamped = *local;
+                stamped.tick = tick;
+                s.outTick = tick;
+                s.hasOutTick = true;
+                if (s.outgoingCount < SnapshotsPerPacket) ++s.outgoingCount;
+                for (u8 i = 0; i + 1 < SnapshotsPerPacket; ++i)
+                    s.outgoing[i] = s.outgoing[i + 1];
+                s.outgoing[SnapshotsPerPacket - 1] = stamped;
+                MessageData state{};
+                state.kind = Message::State;
+                state.guest = s.guest;
+                state.host = s.host;
+                state.serial = ++s.serial;
+                state.ackEvent = s.ackEvent;
+                state.count = s.outgoingCount;
+                for (u8 i = 0; i < s.outgoingCount; ++i)
+                    state.samples[i] = s.outgoing[SnapshotsPerPacket - s.outgoingCount + i];
+                s.send(s.peer, state);
+                const bool resumedAfterPause = s.lastStateSentAt &&
+                    now - *s.lastStateSentAt > 2 * StateSendIntervalMs;
+                s.lastStateSentAt = now;
+                s.nextStateAt = resumedAfterPause
+                    ? now + StateSendIntervalMs
+                    : *s.stateEpoch + (elapsedTicks + 1) * StateSendIntervalMs;
+            }
         } else if (!local && s.mode == Mode::Host && now >= s.nextHello) {
             s.nextHello = now + 250;
             s.send(s.peer, {Message::Spawn, s.guest, s.host, 0, 0, {}, 0, {}});

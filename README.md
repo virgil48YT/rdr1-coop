@@ -21,9 +21,15 @@ Working:
   with gait clamped while crouched.
 * **batched snapshots** — every datagram carries the previous two snapshots (~30 Hz), so a lost
   packet leaves no hole in the interpolation window.
+* **steady sender clock and relay** — sender ticks follow monotonic elapsed time, the client drains
+  UDP input each frame, and the relay forwards state datagrams immediately without a queue or
+  server-side send cadence.
 * **playout clock** — the replica renders on the sender's own fixed-rate tick, about 100 ms behind,
   instead of on "time since the last packet arrived". Arrival jitter was what the old teleport
   threshold existed to hide; snapping is now reserved for real discontinuities.
+* **replica AI suppression** — perception and weapon/flee reactions are disabled, spawned tasks are
+  cleared, and an indefinite stand-still task holds the remote actor when it has no replicated
+  movement; locomotion still uses scripted movement tasks.
 * **reliable events** — shots, death, normalized health, and damage-to-peer updates are resent
   every 120 ms until acknowledged in the peer's next snapshot (at most 6 attempts).
 * position, heading, gait, aim, weapon, frozen state, name tags, friend blips, HUD
@@ -36,8 +42,8 @@ extrapolation, and a 9 m hard-snap threshold.
 
 Rough:
 
-* the remote actor is still driven by script natives (`MoveTo`, `Teleport`); animation phase and
-  foot placement never match, and movement has to be corrected once the error is real
+* the remote actor is still driven by script tasks (`MoveTo`) and hard snaps (`Teleport`) for
+  discontinuities; animation phase and foot placement never match
 * health changes and damage to the remote replica are relayed; hit attribution, limb damage,
   hit reactions and ragdoll control are not yet synchronized
 * mounts, whistling for a horse, NPCs and door/object interactions are not synchronized

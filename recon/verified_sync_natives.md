@@ -163,3 +163,38 @@ argument, then calling `nativeCall`. Thus a verified 32-bit native hash can be
 zero-extended and invoked through the SDK; this does not verify an unknown
 signature. Calls must still use the SDK's script invocation context and the
 verified argument and return types.
+
+## Replica actor AI suppression
+
+These registrations were verified in the same local `RDR.exe` build listed
+above. SDK signatures retain `Any` where the wrapper and NativeDB do not give
+a stronger type. The PC script examples confirm actor-handle call sites but do
+not establish a blanket way to disable all ambient schedules.
+
+| Native | Hash | Local registration VA | SDK/NativeDB signature | PC script evidence |
+|---|---:|---:|---|---|
+| `AI_DISABLE_PERCEPTION` | `0x8BBB7B12` | `0x140BE8D1E` | `void(Any)` | `twinrocks_escort.c` and `event_tes_boss.c` pass an actor reference |
+| `SET_ACTOR_ALLOW_WEAPON_REACTIONS` | `0x003D7C2F` | `0x140280701` | `void(Actor, BOOL)` | `cochinay_z.c` and related mission scripts set the actor reaction flag |
+| `SET_ACTOR_ALLOW_WEAPON_REACTION_FLEE` | `0xBAF9D599` | `0x140280717` | `void(Actor, BOOL)` | `cochinay_z.c` sets the flee flag separately from weapon reactions |
+| `AI_BEHAVIOR_SET_ALLOW` | `0x4A69F264` | `0x140C42CEB` | `void(Any, Any, Any)` | `cochinay_z.c` calls it with an actor reference and two zero arguments |
+| `TASK_CLEAR` | `0x16876A25` | `0x140C181C9` | `void(Actor)` | PC scripts such as `dueling.c` clear an actor's current task before changing behavior |
+| `TASK_STAND_STILL` | `0x6F80965D` | `0x140C17F8D` | `void(Actor, float, int, int)` | `nosalida.c` uses `TASK_CLEAR(actor)` then `TASK_STAND_STILL(actor, -1.0f, 0, 0)` |
+| `AI_COMBAT_SET_NEW_STATE_MACHINE_ENABLED` | `0x7F73E1E8` | `0x140C3EDED` | `void(Any, Any)` | `tumbleweed.c` and `nosalida.c` pass an actor reference and `true` |
+| `SET_ACTOR_STOP_UPDATE` | `0xC0F77310` | `0x140AD651F` | `int(Actor, BOOL)` | No confirming PC call found; effects on animation and scripted transform updates are unknown |
+
+The PC-script reference is commit
+[`ef4da4f45c6594da0d325237baa569e9d1b22f23`](https://github.com/Red-Mods/RDR2-Decompiled-Scripts/tree/ef4da4f45c6594da0d325237baa569e9d1b22f23/pc_scripts).
+`AI_DISABLE_PERCEPTION` is used on hostage/boss actors. In `cochinay_z.c`,
+weapon-reaction settings are applied as separate controls; the script then
+calls `AI_BEHAVIOR_SET_ALLOW(actor, 0, 0)`. The behavior identifier and the
+meaning of that final combination are not resolved by the SDK/NativeDB types.
+PC scripts also use `TASK_STAND_STILL(actor, -1.0f, 0, 0)` as a persistent idle
+task. They enable the combat state machine with
+`AI_COMBAT_SET_NEW_STATE_MACHINE_ENABLED(actor, true)`; no script evidence
+shows that disabling this switch disables all actor AI.
+`AI_DISABLE_PERCEPTION`, weapon-reaction suppression, and `TASK_CLEAR` are
+verified controls. A persistent stand-still task can replace idle wandering,
+but none of these proves that all ambient schedules are permanently disabled.
+Do not treat the opaque `AI_BEHAVIOR_SET_ALLOW` arguments, the combat-state-
+machine toggle, or `SET_ACTOR_STOP_UPDATE` as a safe blanket AI-off switch
+without further signature/behavior verification.

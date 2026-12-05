@@ -120,6 +120,7 @@ int main() {
             "jitter history points");
     require(jittered.push(100u, p0) && jittered.push(102u, p2) &&
             jittered.push(105u, p5), "jittered sender ticks");
+    require(!jittered.push(104u, p2), "out-of-order sender tick rejection");
     const auto senderStep = static_cast<float>(SenderTickIntervalMs) / 1000.f;
     const auto jitterMidpoint = jittered.sample(103u, 0.5f, senderStep);
     require(jitterMidpoint && std::abs(jitterMidpoint->position[0] - 3.5f) < 0.01f,

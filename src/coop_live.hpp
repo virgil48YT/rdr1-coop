@@ -17,7 +17,7 @@ inline constexpr u32 Magic = 0x31434452;
 // weapon) and a reliable event channel acknowledged by the peer's snapshot.
 inline constexpr u16 Version = 3;
 inline constexpr u8 SnapshotsPerPacket = 3;
-inline constexpr u64 StateSendIntervalMs = SenderTickIntervalMs;
+inline constexpr u64 StateSendIntervalMs = SenderTickIntervalMs; // 34 ms, about 29.4 Hz
 inline constexpr u64 HeartbeatIntervalMs = 1000;
 inline constexpr u64 PlayoutDelayMs = 100;
 inline constexpr u64 ResendEventMs = 120;
@@ -231,6 +231,7 @@ public:
     u32 playoutTick(u64 now) const;
     float playoutFraction(u64 now) const;
     u32 latestTick() const;
+    // Monotonic sender tick of the latest state sample; this is not a packet count.
     u32 sentTick() const;
     unsigned clockDriftTicks() const;
     // Reliable one-shot events. Queue on the sender, drain on the receiver.
