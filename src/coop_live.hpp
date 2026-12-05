@@ -10,17 +10,22 @@ inline constexpr u16 Port = 27015;
 inline constexpr u64 ConnectTimeoutMs = 8000;
 inline constexpr u32 TargetBuild = 49788435;
 inline constexpr u32 Magic = 0x31434452;
-// v2: sends the sender's tick with every snapshot, batches three snapshots per
-// datagram so a single loss is invisible, carries the ped model/variation
-// instead of a fixed-list index, adds the activity word (posture, drawn
-// weapon) and a reliable event channel acknowledged by the peer's snapshot.
-inline constexpr u16 Version = 2;
+// v3: v2 plus a `World` message, where the first joined player publishes the
+// engine clock and weather the joiner is pulled onto. Bumped because v2 clients
+// would drop the new message type and stand in a different time of day.
+inline constexpr u16 Version = 3;
 inline constexpr u8 SnapshotsPerPacket = 3;
 inline constexpr u64 StateSendIntervalMs = SenderTickIntervalMs;
-inline constexpr u64 PlayoutDelayMs = 100;
+// Four snapshots behind (133 ms at 30 Hz). 100 ms survived a clean LAN, but
+// jitter or a single loss pushed playback into the ceiling clamp, which read as
+// choppy motion. 133 ms still feels immediate.
+inline constexpr u64 PlayoutDelayMs = 133;
 inline constexpr u64 ResendEventMs = 120;
+// World state changes slowly (engine clock, weather), so one message a second
+// is enough and leaves the snapshot channel untouched.
+inline constexpr u64 WorldSendIntervalMs = 1000;
 inline constexpr unsigned EventAttempts = 6;
-enum class Message : u8 { Hello = 1, Welcome, Spawn, State, Event };
+enum class Message : u8 { Hello = 1, Welcome, Spawn, State, Event, World };
 enum class Mode { Offline, Host, Guest };
 struct Character {
     const char* name;
@@ -67,6 +72,14 @@ struct ReceivedSample {
     Sample sample{};
     u64 receivedAt{};
 };
+// Host world state. This is the script-layer stand-in for RAGE's host data
+// sync: both games then run the same deterministic population schedule, so
+// ambient peds, shop hours and patrols line up without streaming any actor.
+struct WorldState {
+    u32 timeOfDay{}; // the engine's own Time handle, applied verbatim
+    u8 weather{};
+    bool operator==(const WorldState&) const = default;
+};
 struct MessageData {
     Message kind{};
     u64 guest{}, host{};
@@ -75,6 +88,7 @@ struct MessageData {
     std::array<Sample, SnapshotsPerPacket> samples{};
     u8 count{};
     Event event{};
+    WorldState world{};
 };
 
 inline bool knownWeapon(i16 value) {
@@ -125,6 +139,10 @@ inline std::optional<Datagram> encode(const MessageData& data) {
         writer.put(static_cast<u8>(data.event.kind), 1);
         writer.put(static_cast<u16>(data.event.first), 2);
         writer.put(static_cast<u16>(data.event.second), 2);
+    } else if (data.kind == Message::World) {
+        if (!data.world.timeOfDay || data.world.weather >= 6) return {};
+        writer.put(data.world.timeOfDay, 4);
+        writer.put(data.world.weather, 1);
     }
     return writer.packet;
 }
@@ -176,6 +194,13 @@ inline std::optional<MessageData> decode(std::span<const u8> bytes) {
             data.count = count;
             break;
         }
+        case Message::World: {
+            if (!data.host || reader.bytes.size() != 5) return {};
+            data.world.timeOfDay = reader.scalar<u32>();
+            data.world.weather = reader.scalar<u8>();
+            if (!data.world.timeOfDay || data.world.weather >= 6) return {};
+            break;
+        }
         case Message::Event: {
             if (!data.host || reader.bytes.size() != 9) return {};
             data.event.id = reader.scalar<u32>();
@@ -224,6 +249,11 @@ public:
     bool queueEvent(EventKind kind, i16 first = 0, i16 second = 0);
     std::vector<Event> takeEvents();
     unsigned pendingEvents() const;
+    // Host world state. Publish is throttled to one message a second by the
+    // transport; the receiver keeps the newest one it decoded.
+    void submitWorld(const WorldState& state);
+    const std::optional<WorldState>& world() const;
+    u64 worldReceivedAt() const;
 private:
     struct State;
     float playout(u64 now) const;

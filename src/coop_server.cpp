@@ -23,6 +23,8 @@ struct Peer {
     u8 count{};
     Sample latest{};
     bool fresh{};
+    std::optional<WorldState> world;
+    u64 worldAt{}, worldSentAt{};
 };
 
 struct TestPatrol {
@@ -196,6 +198,18 @@ public:
                     other.pendingSamples.clear();
                 }
             }
+            if (!solo_ && i == 1 && other.world && now - other.worldAt < 3000 &&
+                now >= peer.worldSentAt) {
+                // Only the first joined player is the world host, so its clock
+                // and weather are the ones that get relayed.
+                peer.worldSentAt = now + 500;
+                MessageData world{};
+                world.kind = Message::World;
+                world.guest = peer.guest;
+                world.host = peer.challenge;
+                world.world = *other.world;
+                send(peer, world);
+            }
         }
         if (now >= nextHeartbeat_) nextHeartbeat_ = now + 250;
         if (verbose_ && now >= nextStats_) {
@@ -257,6 +271,12 @@ private:
         if (!peer || data.host != peer->challenge) return;
         if (data.kind == Message::Spawn) {
             confirm(*peer, now);
+            return;
+        }
+        if (data.kind == Message::World) {
+            confirm(*peer, now);
+            peer->world = data.world;
+            peer->worldAt = now;
             return;
         }
         if (data.kind == Message::State) {

@@ -73,6 +73,17 @@ constexpr UINT64 IsPaused = 0x57246C02, CutscenePlaying = 0xA61FA36B, IsMounted 
 constexpr UINT64 IsCrouching = 0xF6BF4242, IsWeaponDrawn = 0xAB5FB5AC, IsDead = 0x0D798FFE;
 constexpr UINT64 LeftMouse = 0x7D4535A1;
 constexpr UINT64 TaskCrouch = 0x616C803C, TaskDrawWeapon = 0xDB5F6B35;
+// Intent-driven locomotion: the replica runs the engine's own movement task,
+// so its walk cycle is produced by the game instead of reconstructed from
+// teleports. TASK_OVERRIDE_SET_MOVESPEED_ABSOLUTE holds its ground speed at the
+// peer's, and the anim phase lock keeps the stride running across updates.
+constexpr UINT64 OverrideSpeed = 0xCE843315, ClearMoveType = 0x9B9C8628;
+constexpr UINT64 AnimPhaseLock = 0xB03616C2, ReleasePhaseLock = 0xAEBAE989;
+// Host world state: the engine clock as an opaque Time handle, applied verbatim,
+// plus minutes only to decide whether a correction is worth a visible jump.
+constexpr UINT64 GetTimeOfDay = 0x4E1DE7A5, SetTimeOfDay = 0xAD03186C;
+constexpr UINT64 TimeMinutes = 0x7C3D1193;
+constexpr UINT64 GetWeather = 0xEA026ED9, SetWeather = 0x456D7F38;
 }
 
 bool valid(Actor actor) { return actor && native<BOOL>(N::ActorValid, actor); }
@@ -270,6 +281,7 @@ public:
         if (snapped) {
             native<void>(N::ClearTask, actor_);
             moving_ = false;
+            hasTarget_ = false;
             NativeVector destination(dst);
             native<void>(N::Teleport, actor_, destination.data(), FALSE, FALSE, FALSE);
             if (now >= nextSnapLog_) {
@@ -278,19 +290,46 @@ public:
                     moves ? 1 : 0, speed);
             }
         }
-        if ((moving_ && !moves) || (aiming_ && !aims))
-            native<void>(N::ClearTask, actor_);
-        if (moves && (!moving_ || now >= nextMove_)) {
-            NativeVector destination({dst.x + vx * 0.26f, dst.y, dst.z + vz * 0.26f});
-            const int gait = crouch ? 1 : speed > 3.8f ? 3 : speed > 1.65f ? 2 : 1;
+        if (aiming_ && !aims) native<void>(N::ClearTask, actor_);
+        // Issue the movement task once per intent, not once per tick. The old
+        // 140 ms re-issue restarted the locomotion clip and let the engine pick
+        // its own gait, which is what produced the standing/walking flicker and
+        // the choppy motion. A new task goes out only when the peer starts,
+        // stops, changes gait, or their lead point drifts far enough that the
+        // replica would visibly fall behind.
+        const int gait = crouch ? 1 : speed > 3.8f ? 3 : speed > 1.65f ? 2 : 1;
+        const Vector3 lead{dst.x + vx * 0.14f, dst.y, dst.z + vz * 0.14f};
+        const bool reissue = moves && (!moving_ || gait != gait_ || !hasTarget_ ||
+                                       distanceSquared(lead, moveTarget_) > 1.0f);
+        if (reissue) {
+            NativeVector destination(lead);
             native<void>(N::MoveTo, actor_, destination.data(), gait);
-            nextMove_ = now + 140;
-        } else if (!snapped && !moves && !aims && now >= nextMove_ &&
-                   errorSquared > DriftDistance * DriftDistance) {
+            // Travel at the peer's own speed: neither trailing the interpolated
+            // pose nor running ahead of it between intent updates.
+            native<void>(N::OverrideSpeed, actor_, std::clamp(speed, 0.4f, 9.f));
+            moveTarget_ = lead;
+            gait_ = gait;
+            hasTarget_ = true;
+            nextMove_ = now + 250;
+        }
+        if (moving_ && !moves) {
+            native<void>(N::ClearTask, actor_);
+            native<void>(N::ClearMoveType, actor_);
+            hasTarget_ = false;
+        }
+        if (!moves && !aims && !snapped && now >= nextMove_ &&
+            errorSquared > DriftDistance * DriftDistance) {
             // Close a standing gap by walking the last metre instead of snapping.
             NativeVector destination(dst);
             native<void>(N::MoveTo, actor_, destination.data(), 1);
-            nextMove_ = now + 200;
+            nextMove_ = now + 250;
+        }
+        // Phase lock keeps the locomotion cycle continuous across task updates,
+        // so the replica never restarts the walk from frame zero.
+        if (moves != phaseLocked_) {
+            if (moves) native<void>(N::AnimPhaseLock, actor_, 1);
+            else native<void>(N::ReleasePhaseLock, actor_);
+            phaseLocked_ = moves;
         }
         moving_ = moves;
 
@@ -345,6 +384,9 @@ private:
         model_ = variation_ = pendingModel_ = -1;
         weapon_ = NoWeapon;
         aiming_ = gold_ = moving_ = crouched_ = drawn_ = false;
+        hasTarget_ = phaseLocked_ = false;
+        gait_ = 1;
+        moveTarget_ = {};
         nextAim_ = nextEquip_ = nextMove_ = nextPosture_ = nextDraw_ = 0;
         lastHeading_ = NAN;
     }
@@ -447,6 +489,11 @@ private:
     i16 reported_{-1};  // last ped whose clamped variation was logged
     i16 weapon_{NoWeapon};
     bool alternate_{}, aiming_{}, gold_{}, moving_{}, crouched_{}, drawn_{};
+    // Intent replication: the task target last issued to the replica, and the
+    // gait and phase state it was issued with.
+    Vector3 moveTarget_{};
+    bool hasTarget_{}, phaseLocked_{};
+    int gait_{1};
     float lastHeading_{NAN};
     u64 requestAt_{}, retry_{}, nextAim_{}, nextEquip_{}, nextMove_{}, nextPosture_{}, nextDraw_{};
     u64 respawnAt_{}, nextDiag_{}, nextSnapLog_{};
@@ -580,6 +627,8 @@ public:
             ? capture(local, network_.mode()) : std::nullopt);
         ingest();
         for (const auto& event : network_.takeEvents()) handleEvent(event, now);
+        publishWorld(now);
+        applyWorld(now);
         if (canPlay) render(local, now);
         if (hud_) overlay(local, now);
     }
@@ -743,6 +792,44 @@ private:
         }
     }
 
+    // Host world state: the clock and weather the joiner is pulled onto. They
+    // seed the same deterministic population system on both machines, which is
+    // how ambient peds, shop hours and patrols line up without any actor being
+    // streamed - the script-layer equivalent of RAGE's host data sync.
+    void publishWorld(u64 now) {
+        if (network_.mode() == Mode::Offline || !network_.connected() || now < nextWorldSend_)
+            return;
+        nextWorldSend_ = now + 1000;
+        const auto time = native<int>(N::GetTimeOfDay);
+        const auto weather = native<int>(N::GetWeather);
+        if (time <= 0 || weather < 0 || weather >= 6) return;
+        WorldState world{};
+        world.timeOfDay = static_cast<u32>(time);
+        world.weather = static_cast<u8>(weather);
+        network_.submitWorld(world);
+    }
+
+    void applyWorld(u64 now) {
+        const auto& world = network_.world();
+        if (!world || now - network_.worldReceivedAt() > 5000 || now < nextWorldApply_) return;
+        nextWorldApply_ = now + 1000;
+        if (int(world->weather) != appliedWeather_) {
+            native<void>(N::SetWeather, int(world->weather), 3);
+            appliedWeather_ = int(world->weather);
+            log(log_, "World sync: weather %d", appliedWeather_);
+        }
+        const int hostMinutes = native<int>(N::TimeMinutes, int(world->timeOfDay));
+        const int localMinutes = native<int>(N::TimeMinutes, native<int>(N::GetTimeOfDay));
+        if (hostMinutes < 0 || hostMinutes >= 1440 || localMinutes < 0 || localMinutes >= 1440)
+            return;
+        // Under ten minutes of drift is not worth a visible sky jump; the clock
+        // only needs to agree well enough to seed the same population schedule.
+        if (std::abs(std::remainder(float(hostMinutes - localMinutes), 1440.f)) <= 10.f) return;
+        native<void>(N::SetTimeOfDay, int(world->timeOfDay));
+        log(log_, "World sync: clock %02d:%02d (was %02d:%02d)", hostMinutes / 60,
+            hostMinutes % 60, localMinutes / 60, localMinutes % 60);
+    }
+
     void ingest() {
         if (generation_ != network_.generation()) {
             replica_.reset();
@@ -845,6 +932,8 @@ private:
     u16 active_{NoCharacter}, requested_{NoCharacter};
     i16 remoteModel_{-1}, remoteVariation_{-1};
     u64 nextShotEvent_{}, shotFlash_{}, nextShotLog_{};
+    u64 nextWorldSend_{}, nextWorldApply_{};
+    int appliedWeather_{-1};
     bool localDead_{};
     std::size_t row_{};
     bool hud_{true}, replaceAddress_{true}, switched_{}, lastConnected_{};

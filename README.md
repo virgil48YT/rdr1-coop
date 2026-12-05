@@ -10,8 +10,8 @@ replacement for the original multiplayer code.
 
 Working:
 
-* UDP session over LAN, Radmin/VPN or direct IP — protocol **v2** (`Hello` / `Welcome` /
-  `Spawn` / `State` / `Event`). Both players must run the same build.
+* UDP session over LAN, Radmin/VPN or direct IP — protocol **v3** (`Hello` / `Welcome` /
+  `Spawn` / `State` / `Event` / `World`). Both players must run the same build.
 * **ped variation sync** — the peer's real model and variation travel on the wire, so any
   ped the build can stream is replicated, not just the ten entries in the picker. An outfit
   change is a variation write, not a respawn: the actor, blip and weapon survive it.
@@ -23,6 +23,10 @@ Working:
 * **playout clock** — the replica renders on the sender's own fixed-rate tick, about 100 ms behind,
   instead of on "time since the last packet arrived". Arrival jitter was what the old teleport
   threshold existed to hide; snapping is now reserved for real discontinuities.
+* **host world state** — the first joined player publishes the engine clock and weather once a
+  second; the joiner is pulled onto them (`SET_TIME_OF_DAY` only when more than ten minutes off,
+  `SET_WEATHER` on change). Both games then run the same deterministic population schedule, so
+  ambient peds, shop hours and patrols line up without any actor being streamed.
 * **reliable events** — `ShotFired` / `Died` are resent every 120 ms until the peer acknowledges
   them in its next snapshot (echo padded, at most 6 attempts, then dropped).
 * position, heading, gait, aim, weapon, frozen state, name tags, friend blips, HUD

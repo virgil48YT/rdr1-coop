@@ -46,6 +46,8 @@ struct UdpSession::State {
     int error{};
     u64 guest{}, host{}, lastPacket{}, nextHello{}, receiveTime{};
     u64 nextStateAt{};
+    u64 nextWorldAt{}, worldAt{};
+    std::optional<WorldState> pendingWorld, world;
     std::optional<u64> joinStarted;
     u32 serial{}, generation{};
 
@@ -83,6 +85,9 @@ struct UdpSession::State {
         guest = mode == Mode::Guest ? randomNonce() : 0;
         host = 0;
         lastPacket = nextHello = receiveTime = nextStateAt = 0;
+        nextWorldAt = worldAt = 0;
+        pendingWorld.reset();
+        world.reset();
         serial = outTick = 0;
         outgoingCount = batchCount = 0;
         outgoing = {};
@@ -159,6 +164,12 @@ struct UdpSession::State {
                 lastPacket = now;
                 connected = true;
             }
+            return;
+        }
+        if (data.kind == Message::World) {
+            world = data.world;
+            worldAt = now;
+            lastPacket = now;
             return;
         }
         if (data.kind == Message::State) {
@@ -326,6 +337,15 @@ void UdpSession::poll(u64 now, const std::optional<Sample>& local) {
             s.nextHello = now + 250;
             s.send(s.peer, {Message::Spawn, s.guest, s.host, 0, 0, {}, 0, {}});
         }
+        if (s.pendingWorld && now >= s.nextWorldAt) {
+            s.nextWorldAt = now + WorldSendIntervalMs;
+            MessageData world{};
+            world.kind = Message::World;
+            world.guest = s.guest;
+            world.host = s.host;
+            world.world = *s.pendingWorld;
+            s.send(s.peer, world);
+        }
         for (auto it = s.outbox.begin(); it != s.outbox.end();) {
             if (now >= it->nextAt) {
                 if (it->attempts == 0) {
@@ -357,6 +377,16 @@ std::vector<Event> UdpSession::takeEvents() {
 }
 
 unsigned UdpSession::pendingEvents() const { return static_cast<unsigned>(state_->outbox.size()); }
+
+void UdpSession::submitWorld(const WorldState& state) {
+    auto& s = *state_;
+    if (s.mode == Mode::Offline) return;
+    s.pendingWorld = state;
+    s.nextWorldAt = 0; // publish on the next poll
+}
+
+const std::optional<WorldState>& UdpSession::world() const { return state_->world; }
+u64 UdpSession::worldReceivedAt() const { return state_->worldAt; }
 
 Mode UdpSession::mode() const { return state_->mode; }
 bool UdpSession::connected() const { return state_->connected; }
