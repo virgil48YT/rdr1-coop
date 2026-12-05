@@ -26,7 +26,7 @@ u64 randomNonce() {
     return value;
 }
 
-// A 100 ms buffer absorbs late packets without adding excessive input delay.
+// Playout stays behind the peer tick to absorb arrival jitter.
 constexpr float TicksPerMs = 1.f / static_cast<float>(StateSendIntervalMs);
 constexpr float PlayoutLagTicks = static_cast<float>(PlayoutDelayMs) * TicksPerMs;
 
@@ -79,6 +79,11 @@ struct UdpSession::State {
     u32 lastEventId{};
     u32 ackEvent{};
     u32 peerAck{};
+    struct PendingDoor { DoorDelta door; u64 nextAt; unsigned attempts; };
+    std::vector<PendingDoor> doorOutbox;
+    std::vector<DoorDelta> doorInbox;
+    u32 nextDoorId{}, lastDoorId{};
+    bool seenDoor{};
 
     void clearPeer(bool keepGuest = true) {
         const auto previousGuest = guest;
@@ -109,6 +114,10 @@ struct UdpSession::State {
         outbox.clear();
         inbox.clear();
         nextEventId = lastEventId = ackEvent = peerAck = 0;
+        doorOutbox.clear();
+        doorInbox.clear();
+        nextDoorId = lastDoorId = 0;
+        seenDoor = false;
         ++generation;
     }
 
@@ -180,6 +189,15 @@ struct UdpSession::State {
         if (data.kind == Message::World) {
             world = data.world;
             worldAt = now;
+            lastPacket = now;
+            return;
+        }
+        if (data.kind == Message::Door) {
+            if (!seenDoor || newer(data.door.id, lastDoorId)) {
+                lastDoorId = data.door.id;
+                seenDoor = true;
+                doorInbox.push_back(data.door);
+            }
             lastPacket = now;
             return;
         }
@@ -387,6 +405,23 @@ void UdpSession::poll(u64 now, const std::optional<Sample>& local) {
             }
             ++it;
         }
+        for (auto it = s.doorOutbox.begin(); it != s.doorOutbox.end();) {
+            if (now >= it->nextAt) {
+                if (!it->attempts) {
+                    it = s.doorOutbox.erase(it);
+                    continue;
+                }
+                --it->attempts;
+                it->nextAt = now + ResendEventMs;
+                MessageData door{};
+                door.kind = Message::Door;
+                door.guest = s.guest;
+                door.host = s.host;
+                door.door = it->door;
+                s.send(s.peer, door);
+            }
+            ++it;
+        }
     }
 }
 
@@ -406,6 +441,22 @@ std::vector<Event> UdpSession::takeEvents() {
 }
 
 unsigned UdpSession::pendingEvents() const { return static_cast<unsigned>(state_->outbox.size()); }
+
+bool UdpSession::queueDoor(const DoorDelta& source) {
+    auto& s = *state_;
+    if (s.mode == Mode::Offline || !s.host) return false;
+    DoorDelta door = source;
+    door.id = ++s.nextDoorId;
+    s.doorOutbox.push_back({door, 0, DoorAttempts});
+    return true;
+}
+
+std::vector<DoorDelta> UdpSession::takeDoors() {
+    auto& s = *state_;
+    std::vector<DoorDelta> doors;
+    doors.swap(s.doorInbox);
+    return doors;
+}
 
 void UdpSession::submitWorld(const WorldState& state) {
     auto& s = *state_;

@@ -90,6 +90,11 @@ constexpr UINT64 AnimPhaseLock = 0xB03616C2, ReleasePhaseLock = 0xAEBAE989;
 constexpr UINT64 GetTimeOfDay = 0x4E1DE7A5, SetTimeOfDay = 0xAD03186C;
 constexpr UINT64 TimeMinutes = 0x7C3D1193;
 constexpr UINT64 GetWeather = 0xEA026ED9, SetWeather = 0x456D7F38;
+constexpr UINT64 FindNearestDoor = 0x9CB5372B, DoorValid = 0x7F0F079B;
+constexpr UINT64 DoorLocked = 0x19FB9518, DoorOpened = 0x211DD9D2;
+constexpr UINT64 DoorOpening = 0x52BB0836, SetDoorLock = 0x184924E2;
+constexpr UINT64 OpenDoorDirection = 0xAACB4435, SetDoorCurrentSpeed = 0x5BCFC899;
+constexpr UINT64 CloseDoorFast = 0xFEEC0767;
 }
 
 bool valid(Actor actor) { return actor && native<BOOL>(N::ActorValid, actor); }
@@ -697,6 +702,121 @@ private:
     bool attachmentKnown_{}, attached_{}, mountMoving_{}, mountStanding_{};
     u16 lastRemoteHealth_{1000};
 };
+
+class DoorSynchronizer {
+public:
+    void reset() {
+        observations_.clear();
+        suppressions_.clear();
+        nextScan_ = 0;
+    }
+
+    void apply(u64 now, UdpSession& network) {
+        for (const auto& delta : network.takeDoors()) {
+            NativeVector probe({delta.probe[0], delta.probe[1], delta.probe[2]});
+            const int door = native<int>(N::FindNearestDoor, probe.data(), 7.5f);
+            if (!door || !native<BOOL>(N::DoorValid, door)) continue;
+            const bool locked = native<BOOL>(N::DoorLocked, door) != FALSE;
+            const bool open = native<BOOL>(N::DoorOpened, door) != FALSE ||
+                              native<BOOL>(N::DoorOpening, door) != FALSE;
+            if (locked != delta.locked) native<void>(N::SetDoorLock, door, int(delta.locked));
+            if (open != delta.open) {
+                if (delta.open) {
+                    native<void>(N::OpenDoorDirection, door, 1);
+                    native<int>(N::SetDoorCurrentSpeed, door, 2.f, 2.f);
+                } else {
+                    native<void>(N::CloseDoorFast, door);
+                }
+                suppressions_.push_back({door, delta.locked, delta.open, now + 1000});
+            }
+            if (locked != delta.locked && open == delta.open)
+                suppressions_.push_back({door, delta.locked, delta.open, now + 1000});
+            updateObservation(door, delta, now);
+        }
+    }
+
+    void scan(Actor local, u64 now, UdpSession& network) {
+        if (!local || !valid(local) || !network.connected() || now < nextScan_) return;
+        nextScan_ = now + 350;
+        const auto center = position(local);
+        if (!finite(center)) return;
+        std::vector<int> seen;
+        seen.reserve(9);
+        for (int x = -1; x <= 1; ++x) {
+            for (int z = -1; z <= 1; ++z) {
+                const Vector3 point{center.x + float(x * 10), center.y,
+                                    center.z + float(z * 10)};
+                NativeVector probe(point);
+                const int door = native<int>(N::FindNearestDoor, probe.data(), 7.5f);
+                if (!door || !native<BOOL>(N::DoorValid, door) ||
+                    std::find(seen.begin(), seen.end(), door) != seen.end()) continue;
+                seen.push_back(door);
+                const bool locked = native<BOOL>(N::DoorLocked, door) != FALSE;
+                const bool open = native<BOOL>(N::DoorOpened, door) != FALSE ||
+                                  native<BOOL>(N::DoorOpening, door) != FALSE;
+                auto found = std::find_if(observations_.begin(), observations_.end(),
+                    [door](const Observation& observation) { return observation.handle == door; });
+                if (found == observations_.end()) {
+                    observations_.push_back({door, DoorDelta{0, {point.x, point.y, point.z},
+                                                              locked, open}, now});
+                    continue;
+                }
+                found->lastSeen = now;
+                if (suppressLocalEcho(door, locked, open, now)) {
+                    found->state.locked = locked;
+                    found->state.open = open;
+                    continue;
+                }
+                if (found->state.locked != locked || found->state.open != open) {
+                    DoorDelta delta{0, {point.x, point.y, point.z}, locked, open};
+                    if (network.queueDoor(delta)) found->state = delta;
+                }
+            }
+        }
+        std::erase_if(observations_, [now](const Observation& observation) {
+            return now - observation.lastSeen > 5000;
+        });
+        std::erase_if(suppressions_, [now](const Suppression& suppression) {
+            return now >= suppression.expiresAt;
+        });
+    }
+
+private:
+    struct Observation { int handle; DoorDelta state; u64 lastSeen; };
+    struct Suppression { int handle; bool locked, open; u64 expiresAt; };
+
+    bool suppressLocalEcho(int door, bool locked, bool open, u64 now) {
+        for (auto it = suppressions_.begin(); it != suppressions_.end();) {
+            if (now >= it->expiresAt) {
+                it = suppressions_.erase(it);
+                continue;
+            }
+            if (it->handle == door) {
+                const bool matches = it->locked == locked && it->open == open;
+                if (matches) it = suppressions_.erase(it);
+                return true;
+            }
+            ++it;
+        }
+        return false;
+    }
+
+    void updateObservation(int door, const DoorDelta& state, u64 now) {
+        auto found = std::find_if(observations_.begin(), observations_.end(),
+            [door](const Observation& observation) { return observation.handle == door; });
+        if (found == observations_.end())
+            observations_.push_back({door, state, now});
+        else {
+            found->state = state;
+            found->lastSeen = now;
+        }
+    }
+
+    std::vector<Observation> observations_;
+    std::vector<Suppression> suppressions_;
+    u64 nextScan_{};
+};
+
 std::optional<Pose> capturePose(Actor actor, Entity id) {
     if (!actor || !valid(actor)) return {};
     Pose pose{};
@@ -820,6 +940,8 @@ public:
         GetPrivateProfileStringA("Network", "Server", "127.0.0.1",
                                  server.data(), static_cast<DWORD>(server.size()), ini_.c_str());
         server_ = validSessionAddress(server.data()) ? server.data() : "127.0.0.1";
+        doorSyncEnabled_ = GetPrivateProfileIntA("Sync", "Doors", 0, ini_.c_str()) != 0;
+        if (doorSyncEnabled_) log(log_, "Door sync enabled by RDRCoop.ini");
         log(log_, "Activated ScriptHook callback on target build %lu",
             static_cast<unsigned long>(TargetBuild));
     }
@@ -850,6 +972,7 @@ public:
             }
         }
         if (local != lastLocal_ || active_ != previous) {
+            if (local != lastLocal_) doors_.reset();
             lastLocal_ = local;
             if (local) {
                 const auto model = native<int>(N::ActorEnum, local);
@@ -864,6 +987,12 @@ public:
         network_.poll(now, local && !cutscene && network_.mode() != Mode::Offline
             ? capture(local, network_.mode(), attachment_) : std::nullopt);
         ingest();
+        if (doorSyncEnabled_) {
+            doors_.apply(now, network_);
+            doors_.scan(local, now, network_);
+        } else {
+            network_.takeDoors();
+        }
         for (const auto& event : network_.takeEvents()) handleEvent(event, local, now);
         applyPendingDamage(local);
         publishWorld(now);
@@ -981,6 +1110,7 @@ private:
         replica_.reset();
         history_ = {};
         mountHistory_ = {};
+        doors_.reset();
         serial_.reset();
         lastConnected_ = false;
         generation_ = network_.generation();
@@ -1226,6 +1356,7 @@ private:
     Replica replica_;
     MotionHistory history_;
     MotionHistory mountHistory_;
+    DoorSynchronizer doors_;
     LocalAttachment attachment_;
     std::optional<u32> serial_;
     Actor lastLocal_{};
@@ -1237,7 +1368,7 @@ private:
     std::optional<u16> pendingDamage_;
     u16 localHealth_{1000};
     u64 nextHealthAt_{}, nextShotEvent_{}, shotFlash_{}, nextShotLog_{};
-    bool localDead_{}, localHealthKnown_{}, remoteHealthPending_{};
+    bool localDead_{}, localHealthKnown_{}, remoteHealthPending_{}, doorSyncEnabled_{};
     u64 nextWorldSend_{}, nextWorldApply_{};
     int appliedWeather_{-1};
     std::size_t row_{};

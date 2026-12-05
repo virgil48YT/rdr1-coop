@@ -56,13 +56,26 @@ intentionally unresolved. Local sites are VAs.
 | `OPEN_DOOR` | `0x30503E81` | `0x1406F9D0D` | `void(Any, Any, Any)` |
 | `OPEN_DOOR_DIRECTION` | `0xAACB4435` | `0x1406F9D23` | `void(Any, Any)` |
 | `CLOSE_DOOR` | `0x075B1736` | `0x1406F9D65` | `void(Any, Any)` |
+| `CLOSE_DOOR_FAST` | `0xFEEC0767` | `0x1406F9D7B` | `void(Any)` |
 
 PC `doorkick.c` obtains an object reference, calls
 `FIND_NEAREST_DOOR(&position, 1.0f)`, then calls `OPEN_DOOR_DIRECTION` and
 `SET_DOOR_CURRENT_SPEED`. Other PC scripts call `FIND_NEAREST_DOOR` with a
 position reference and a radius such as `2.0f` or `10.0f`, then guard use with
 `IS_DOOR_VALID`. This verifies a nearby-door query and common call order, not
-an all-doors enumeration API or stronger native parameter types.
+an all-doors enumeration API or stronger native parameter types. PC
+`rcm_bonnie1.c`/`rcm_bonnie2.c` call `SET_DOOR_LOCK(&door, 1)` to lock and
+`SET_DOOR_LOCK(&door, 0)` to unlock; the scripts also guard those calls with
+`IS_DOOR_LOCKED`. The same scripts use `CLOSE_DOOR_FAST(&door)` when the door
+is not already closing. `doorkick.c` calls
+`OPEN_DOOR_DIRECTION(&door, 1)` followed by
+`SET_DOOR_CURRENT_SPEED(&door, 2.0f, 2.0f)`. These call sites verify argument
+count and order while SDK/NativeDB retain `Any` for the opaque slots.
+
+The local executable registration scan additionally confirmed
+`CLOSE_DOOR_FAST` at initializer VA `0x1406F9D7B`. Door replication uses a
+position probe passed to `FIND_NEAREST_DOOR` on both peers; it does not assume
+door handles are portable or that the native enumerates every door.
 
 ## Nearby NPCs and actors
 

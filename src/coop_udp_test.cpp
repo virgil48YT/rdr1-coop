@@ -83,10 +83,28 @@ bool motionHistoryTest() {
            std::abs(horse->position[0] - 3.f) < 0.01f;
 }
 
+bool doorCodecTest() {
+    MessageData message{};
+    message.kind = Message::Door;
+    message.guest = 11;
+    message.host = 17;
+    message.door = DoorDelta{3, {-125.5f, 4.f, 99.25f}, true, false};
+    const auto packet = encode(message);
+    const auto decoded = packet ? decode(packet->view()) : std::nullopt;
+    if (!decoded || decoded->door != message.door) return false;
+    message.door.probe[0] = NAN;
+    if (encode(message)) return false;
+    return true;
+}
+
 int main() {
     if (!motionHistoryTest()) {
         std::cerr << "Motion history failed jitter, ordering, mount, teleport, or attachment checks\n";
         return 27;
+    }
+    if (!doorCodecTest()) {
+        std::cerr << "Door message codec validation failed\n";
+        return 28;
     }
 
     UdpSession host, guest, extra;
@@ -180,6 +198,22 @@ int main() {
         guest.world()->weather != published.weather) {
         std::cerr << "World state not relayed\n";
         return 15;
+    }
+
+    DoorDelta door{0, {-2170.f, 23.f, 2592.f}, true, true};
+    if (!guest.queueDoor(door)) return 29;
+    bool doorDelivered{};
+    for (unsigned i = 0; i < 40 && !doorDelivered; ++i, t += 33) {
+        guest.poll(t, second);
+        host.poll(t, first);
+        for (const auto& received : host.takeDoors())
+            if (received.probe == door.probe && received.locked && received.open)
+                doorDelivered = true;
+        Sleep(1);
+    }
+    if (!doorDelivered) {
+        std::cerr << "Door state not delivered\n";
+        return 30;
     }
 
     // Reliable events: queued on one side, delivered and acknowledged by the other.
@@ -282,5 +316,5 @@ int main() {
     if (guest.timedOut() || guest.mode() != Mode::Guest) return 7;
     guest.poll(t + ConnectTimeoutMs, second);
     if (!guest.timedOut() || guest.mode() != Mode::Offline || guest.connected()) return 8;
-    std::cout << "Winsock loopback passed: cadence, burst drain, ordering, ped/mount sync, playout, world, events\n";
+    std::cout << "Winsock loopback passed: cadence, burst drain, ordering, ped/mount sync, playout, world, doors, events\n";
 }

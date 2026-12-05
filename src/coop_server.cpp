@@ -296,6 +296,18 @@ private:
             peer->worldAt = now;
             return;
         }
+        if (data.kind == Message::Door) {
+            confirm(*peer, now);
+            const auto seatIndex = static_cast<std::size_t>(peer - peers_.data());
+            auto& target = peers_[1 - seatIndex];
+            if (target.confirmed) {
+                MessageData relay = data;
+                relay.guest = target.guest;
+                relay.host = target.challenge;
+                send(target, relay);
+            }
+            return;
+        }
         if (data.kind == Message::State) {
             if (!data.count) return;
             if (peer->count && !newer(data.samples[data.count - 1].tick,
@@ -422,6 +434,19 @@ int test(bool solo) {
             second.remote()->model != left.model ||
             second.remote()->weapon != left.weapon || !second.world() ||
             second.world()->timeOfDay != 43200 || second.world()->weather != 3) return 4;
+        DoorDelta door{1, {-18.f, 1.f, 7.f}, true, true};
+        if (!second.queueDoor(door)) return 8;
+        bool doorRelayed{};
+        for (u64 now = 3000; now < 3600 && !doorRelayed; now += 33) {
+            first.poll(now, left);
+            second.poll(now, right);
+            server.tick(now);
+            for (const auto& receivedDoor : first.takeDoors())
+                if (receivedDoor.probe == door.probe && receivedDoor.locked &&
+                    receivedDoor.open) doorRelayed = true;
+            Sleep(1);
+        }
+        if (!doorRelayed) return 9;
     }
     return 0;
 }

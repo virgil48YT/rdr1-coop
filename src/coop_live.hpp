@@ -10,9 +10,10 @@ inline constexpr u16 Port = 27015;
 inline constexpr u64 ConnectTimeoutMs = 8000;
 inline constexpr u32 TargetBuild = 49788435;
 inline constexpr u32 Magic = 0x31434452;
+// v5 adds reliable door-state deltas to v4 mount and host-world sync.
 // v4 adds mount state and host World messages to v3 state batches.
 // v3 adds challenge-bound heartbeats and reliable health/damage events to v2.
-inline constexpr u16 Version = 4;
+inline constexpr u16 Version = 5;
 inline constexpr u8 SnapshotsPerPacket = 3;
 inline constexpr u64 StateSendIntervalMs = SenderTickIntervalMs; // 34 ms, about 29.4 Hz
 inline constexpr u64 HeartbeatIntervalMs = 1000;
@@ -21,11 +22,12 @@ inline constexpr u64 HeartbeatIntervalMs = 1000;
 // choppy motion. 133 ms still feels immediate.
 inline constexpr u64 PlayoutDelayMs = 133;
 inline constexpr u64 ResendEventMs = 120;
+inline constexpr unsigned DoorAttempts = 6;
 // World state changes slowly (engine clock, weather), so one message a second
 // is enough and leaves the snapshot channel untouched.
 inline constexpr u64 WorldSendIntervalMs = 1000;
 inline constexpr unsigned EventAttempts = 6;
-enum class Message : u8 { Hello = 1, Welcome, Spawn, State, Event, Heartbeat, World };
+enum class Message : u8 { Hello = 1, Welcome, Spawn, State, Event, Heartbeat, World, Door };
 enum class Mode { Offline, Host, Guest };
 struct Character {
     const char* name;
@@ -85,6 +87,12 @@ struct WorldState {
     u8 weather{};
     bool operator==(const WorldState&) const = default;
 };
+struct DoorDelta {
+    u32 id{};
+    Vec probe{};
+    bool locked{}, open{};
+    bool operator==(const DoorDelta&) const = default;
+};
 struct MessageData {
     Message kind{};
     u64 guest{}, host{};
@@ -94,6 +102,7 @@ struct MessageData {
     u8 count{};
     Event event{};
     WorldState world{};
+    DoorDelta door{};
 };
 
 inline bool knownWeapon(i16 value) {
@@ -165,6 +174,14 @@ inline std::optional<Datagram> encode(const MessageData& data) {
             !data.world.timeOfDay || data.world.weather >= 6) return {};
         writer.put(data.world.timeOfDay, 4);
         writer.put(data.world.weather, 1);
+    } else if (data.kind == Message::Door) {
+        if (!data.guest || !data.host || data.serial || !data.door.id) return {};
+        for (const auto coordinate : data.door.probe) {
+            if (!std::isfinite(coordinate) || std::abs(coordinate) > 1048600.f) return {};
+            writer.put(std::bit_cast<u32>(coordinate), 4);
+        }
+        writer.put((data.door.locked ? 1u : 0u) | (data.door.open ? 2u : 0u), 1);
+        writer.put(data.door.id, 4);
     }
     return writer.packet;
 }
@@ -235,6 +252,19 @@ inline std::optional<MessageData> decode(std::span<const u8> bytes) {
             if (!data.world.timeOfDay || data.world.weather >= 6) return {};
             break;
         }
+        case Message::Door: {
+            if (!data.host || data.serial || reader.bytes.size() != 17) return {};
+            for (auto& coordinate : data.door.probe) {
+                coordinate = reader.scalar<float>();
+                if (!std::isfinite(coordinate) || std::abs(coordinate) > 1048600.f) return {};
+            }
+            const auto flags = reader.scalar<u8>();
+            data.door.locked = (flags & 1u) != 0;
+            data.door.open = (flags & 2u) != 0;
+            data.door.id = reader.scalar<u32>();
+            if ((flags & ~3u) || !data.door.id) return {};
+            break;
+        }
         case Message::Event: {
             if (!data.host || reader.bytes.size() != 9) return {};
             data.event.id = reader.scalar<u32>();
@@ -289,6 +319,8 @@ public:
     bool queueEvent(EventKind kind, i16 first = 0, i16 second = 0);
     std::vector<Event> takeEvents();
     unsigned pendingEvents() const;
+    bool queueDoor(const DoorDelta& door);
+    std::vector<DoorDelta> takeDoors();
     // Host world state. Publish is throttled to one message a second by the
     // transport; the receiver keeps the newest one it decoded.
     void submitWorld(const WorldState& state);
