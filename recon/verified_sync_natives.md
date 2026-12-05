@@ -46,6 +46,20 @@ Both hashes were confirmed in the local build's registration initializers;
 arguments. The co-op loop calls it only while networking is enabled and the
 game reports paused, leaving offline pause behavior unchanged.
 
+## Player input lock
+
+| Native | Hash | Local registration VA | Declared signature |
+|---|---:|---:|---|
+| `IS_PLAYER_CONTROLLABLE` | `0x9613C2D0` | `0x140AD5B95` | `int(Player)` |
+| `SET_PLAYER_CONTROL` | `0xD17AFCD8` | `0x140AD5B27` | `void(Player, BOOL, int, BOOL)` |
+
+Both hashes are registered in the local executable and have typed SDK/NativeDB
+declarations. PC scripts call `SET_PLAYER_CONTROL(0, 0, 0, 0)` to disable player
+control and `(0, 1, 0, 0)` to restore it. The HUD uses
+`IS_PLAYER_CONTROLLABLE(0)` to preserve the prior state, blocking DirectInput
+game actions while the modal overlay is open without re-enabling control if it
+was already disabled.
+
 ## Doors
 
 All rows below are present in the local executable's native registration

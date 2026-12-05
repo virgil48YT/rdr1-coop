@@ -75,6 +75,7 @@ constexpr UINT64 AddBlip = 0xEFB9362F, BlipValid = 0xDCC10BA9, RemoveBlip = 0xD8
 constexpr UINT64 BlipName = 0xDC249B12, Project = 0xBB3CDF72;
 constexpr UINT64 IsPaused = 0x57246C02, UnpauseGame = 0x0BF2CD82;
 constexpr UINT64 CutscenePlaying = 0xA61FA36B;
+constexpr UINT64 IsPlayerControllable = 0x9613C2D0, SetPlayerControl = 0xD17AFCD8;
 constexpr UINT64 IsRiding = 0xA6BBE769, GetActorsHorse = 0x8DDE894F;
 constexpr UINT64 ActorMountActor = 0xC28242F4, ActorDismountNow = 0x0666B436;
 constexpr UINT64 IsCrouching = 0xF6BF4242, IsWeaponDrawn = 0xAB5FB5AC, IsDead = 0x0D798FFE;
@@ -1528,6 +1529,7 @@ public:
             }
         }
         for (auto key : keys) handleKey(key, local, canPlay, now);
+        updatePlayerControlLock(local != 0);
         if (canPlay) applySelection(local, now);
 
         syncHealth(local, now);
@@ -1554,6 +1556,27 @@ public:
     }
 
 private:
+    void updatePlayerControlLock(bool hasPlayer) {
+        const bool shouldLock = hud_ && hasPlayer;
+        if (shouldLock) {
+            if (!gameInputLocked_) {
+                playerWasControllable_ =
+                    native<BOOL>(N::IsPlayerControllable, 0) != FALSE;
+                gameInputLocked_ = true;
+            }
+            if (playerWasControllable_ &&
+                native<BOOL>(N::IsPlayerControllable, 0) != FALSE)
+                native<void>(N::SetPlayerControl, 0, FALSE, 0, FALSE);
+            return;
+        }
+        if (gameInputLocked_) {
+            if (playerWasControllable_)
+                native<void>(N::SetPlayerControl, 0, TRUE, 0, FALSE);
+            gameInputLocked_ = false;
+            playerWasControllable_ = false;
+        }
+    }
+
     void cycle(Actor local, bool canPlay, u64 now) {
         if (!local) {
             feedback_ = "Waiting for your Story Mode character.";
@@ -1936,6 +1959,7 @@ private:
     int appliedWeather_{-1};
     std::size_t row_{};
     bool hud_{true}, replaceAddress_{true}, switched_{}, lastConnected_{};
+    bool gameInputLocked_{}, playerWasControllable_{};
 };
 
 std::mutex keyMutex;
