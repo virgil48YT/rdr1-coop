@@ -157,15 +157,16 @@ public:
         }
         for (std::size_t i = 0; i < peers_.size(); ++i) {
             auto& peer = peers_[i];
-            if (!solo_ || !peer.confirmed || !peer.count || now - peer.poseAt >= 950)
-                continue;
-            if (now >= nextSoloAt_) {
+            if (solo_ && peer.confirmed && peer.count && now - peer.poseAt < 950 &&
+                now >= nextSoloAt_) {
                 nextSoloAt_ = now + StateSendIntervalMs;
                 const auto bot = testPartner(peer.latest, patrol_, now, ++soloTick_);
                 if (bot) forward(peer, {bot->pose.id, *bot});
             }
-            if (!solo_ && i == 1 && other.world && now - other.worldAt < 3000 &&
-                now >= peer.worldSentAt) {
+            if (!solo_ && i == 1) {
+                const auto& host = peers_[0];
+                if (!host.world || now < host.worldAt || now - host.worldAt >= 3000 ||
+                    now < peer.worldSentAt) continue;
                 // Only the first joined player is the world host, so its clock
                 // and weather are the ones that get relayed.
                 peer.worldSentAt = now + 500;
@@ -173,7 +174,7 @@ public:
                 world.kind = Message::World;
                 world.guest = peer.guest;
                 world.host = peer.challenge;
-                world.world = *other.world;
+                world.world = *host.world;
                 send(peer, world);
             }
         }
@@ -371,6 +372,7 @@ int test(bool solo) {
     right.model = 646;
     right.weapon = 4;
     if (!solo) {
+        first.submitWorld({43200, 3});
         right.activity = Mounted;
         right.mountModel = 511;
         right.pose.attachmentRevision = 3;
@@ -412,7 +414,8 @@ int test(bool solo) {
             received.mountModel != right.mountModel || received.mountPose.id != 1 ||
             received.mountPose.positionCm != right.mountPose.positionCm ||
             second.remote()->model != left.model ||
-            second.remote()->weapon != left.weapon) return 4;
+            second.remote()->weapon != left.weapon || !second.world() ||
+            second.world()->timeOfDay != 43200 || second.world()->weather != 3) return 4;
     }
     return 0;
 }
