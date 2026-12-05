@@ -87,6 +87,7 @@ generic actor enumeration API.
 | `GET_ACTORSET_SIZE` | `0xA24F4799` | `0x140AD672F` | `int(ActorSet)` |
 | `IS_ACTOR_VALID` | `0xBA6C3E92` | `0x14027FF5B` | `BOOL(Actor)` |
 | `GET_POSITION` | `0x99BD9D6F` | `0x140AD59DD` | `void(Actor, Vector3*)` |
+| `GET_ACTOR_VELOCITY` | `0xAD6AF65C` | `0x14027FFDF` | `Any(Actor, Vector3*)` |
 | `GET_HEADING` | `0x42DE39F0` | `0x140AD59F3` | `float(Actor)` |
 | `GET_ACTOR_ENUM` | `0x0B28E9EC` | `0x14022ACF9` | `int(Actor)` |
 | `GET_ACTOR_ENUM_STRING` | `0xD98CB6F6` | `0x14022AD0F` | `const char*(Actor)` |
@@ -225,6 +226,31 @@ mounted state, and attaching a rider. `TASK_MOUNT`/`TASK_DISMOUNT` retain
 opaque `Any` signatures; do not guess task-sequence flags or timing arguments
 for direct use. Although `ACTOR_DISMOUNT_NOW` has a typed SDK wrapper and a
 local registration, no inspected PC script demonstrates its behavior.
+
+## Intent-driven movement and host-world clock/weather
+
+The local executable registers all natives below. Each VA is the initializer
+instruction loading the hash into `EDX`; the initializer calls the table
+registration routine at `0x1401E7140`. Signatures are the SDK/NativeDB
+declarations. `Any` is retained where those sources do not resolve a stronger
+type.
+
+| Native | Hash | Local registration VA | SDK/NativeDB signature | Decompiled script evidence |
+|---|---:|---:|---|---|
+| `TASK_OVERRIDE_SET_MOVESPEED_ABSOLUTE` | `0xCE843315` | `0x140C18221` | `void(Any, Any)` | Xbox 360 `mp_race.c` passes an actor-like value and speed; PC call site not found |
+| `TASK_OVERRIDE_CLEAR_MOVETYPE` | `0x9B9C8628` | `0x140C181DF` | `void(Any)` | PC `rcm_water3.c` and `rcm_lights4.c` pass an actor reference |
+| `SET_ACTOR_ANIM_PHASE_LOCK` | `0xB03616C2` | `0x140CE01DB` | `void(Any, Any)` | PC `fivefingerfillet.c` passes an actor reference and a phase value |
+| `RELEASE_ACTOR_ANIM_PHASE_LOCK` | `0xAEBAE989` | `0x140CE01F1` | `void(Any)` | PC `fivefingerfillet.c` passes an actor reference |
+| `GET_TIME_OF_DAY` | `0x4E1DE7A5` | `0x140657C6D` | `int()` | PC horseshoes scripts read the time handle |
+| `SET_TIME_OF_DAY` | `0xAD03186C` | `0x140657D07` | `void(int)` | PC poker scripts pass `MAKE_TIME_OF_DAY(...)` |
+| `GET_MINUTES_FROM_TIME_OF_DAY` | `0x7C3D1193` | `0x140657B7B` | `int(int)` | PC `pause.c` and `pr_end.c` pass a time value |
+| `GET_WEATHER` | `0xEA026ED9` | `0x1406FA861` | `int()` | PC `campfire04_gringo.c` and `campfire05_gringo.c` query it |
+| `SET_WEATHER` | `0x456D7F38` | `0x1406FA84B` | `void(int, int)` | PC `pressstart.c` and `fivefingerfillet_esc_teleport.c` pass weather and transition values |
+
+These registrations and script call sites verify the names, hashes, argument
+counts, and declared signatures. The two `Any` arguments on the movement-speed
+and animation-phase calls remain opaque in SDK/NativeDB; the examples support
+the usage above but do not establish more precise C++ types.
 
 ## Bounty and wanted-state access
 

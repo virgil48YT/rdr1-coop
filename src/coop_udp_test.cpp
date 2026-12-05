@@ -166,6 +166,22 @@ int main() {
         return 10;
     }
 
+    // Host world state: the joiner receives the clock and weather the host published.
+    WorldState published{};
+    published.timeOfDay = 43200;
+    published.weather = 3;
+    host.submitWorld(published);
+    for (unsigned i = 0; i < 40 && !guest.world(); ++i, t += 33) {
+        host.poll(t, first);
+        guest.poll(t, second);
+        Sleep(1);
+    }
+    if (!guest.world() || guest.world()->timeOfDay != published.timeOfDay ||
+        guest.world()->weather != published.weather) {
+        std::cerr << "World state not relayed\n";
+        return 15;
+    }
+
     // Reliable events: queued on one side, delivered and acknowledged by the other.
     if (!guest.queueEvent(EventKind::ShotFired, 12, 0)) return 11;
     bool delivered{};
@@ -266,5 +282,5 @@ int main() {
     if (guest.timedOut() || guest.mode() != Mode::Guest) return 7;
     guest.poll(t + ConnectTimeoutMs, second);
     if (!guest.timedOut() || guest.mode() != Mode::Offline || guest.connected()) return 8;
-    std::cout << "Winsock loopback passed: cadence, burst drain, ordering, ped/mount sync, playout, events\n";
+    std::cout << "Winsock loopback passed: cadence, burst drain, ordering, ped/mount sync, playout, world, events\n";
 }

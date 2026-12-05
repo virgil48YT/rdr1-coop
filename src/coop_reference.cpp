@@ -121,6 +121,18 @@ int main() {
     mountSample.mountModel = coop::live::NoMount;
     require(!coop::live::encode(mountState), "mounted state requires a known mount archetype");
 
+    coop::live::MessageData worldState{};
+    worldState.kind = coop::live::Message::World;
+    worldState.guest = 17;
+    worldState.host = 29;
+    worldState.world = {43200, 3};
+    const auto worldPacket = coop::live::encode(worldState);
+    const auto decodedWorld = worldPacket ? coop::live::decode(worldPacket->view()) : std::nullopt;
+    require(decodedWorld && decodedWorld->world == worldState.world,
+            "host world state round trip");
+    worldState.world.weather = 6;
+    require(!coop::live::encode(worldState), "invalid world weather rejected");
+
     require(motion.push(12.0, second) && motion.push(10.0, first), "reordered snapshots");
     const auto rendered = motion.sample(11.0, 125.0);
     require(rendered && rendered->position[0] == 1.f, "position interpolation");

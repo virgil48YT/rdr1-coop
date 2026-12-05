@@ -11,8 +11,7 @@ replacement for the original multiplayer code.
 Working:
 
 * UDP session over LAN, Radmin/VPN or direct IP — protocol **v4** (`Hello` / `Welcome` /
-  `Spawn` / `State` / `Event` / `Heartbeat`). Heartbeats keep a solo waiting session alive and
-  prevent one client from being re-seated as its own second player. Both players must run the same build.
+  `Spawn` / `State` / `Event` / `Heartbeat` / `World`). Both players must run the same build.
 * **ped variation sync** — the peer's real model and variation travel on the wire, so any
   ped the build can stream is replicated, not just the ten entries in the picker. An outfit
   change is a variation write, not a respawn: the actor, blip and weapon survive it.
@@ -24,21 +23,25 @@ Working:
 * **steady sender clock and relay** — sender ticks follow monotonic elapsed time, the client drains
   UDP input each frame, and the relay forwards state datagrams immediately without a queue or
   server-side send cadence.
-* **playout clock** — the replica renders on the sender's own fixed-rate tick, about 100 ms behind,
+* **playout clock** — the replica renders on the sender's own fixed-rate tick, about 133 ms behind,
   instead of on "time since the last packet arrived". Arrival jitter was what the old teleport
   threshold existed to hide; snapping is now reserved for real discontinuities.
 * **replica AI suppression** — perception and weapon/flee reactions are disabled, spawned tasks are
   cleared, and an indefinite stand-still task holds the remote actor when it has no replicated
   movement; locomotion still uses scripted movement tasks.
-* **reliable events** — shots, death, normalized health, and damage-to-peer updates are resent
-  every 120 ms until acknowledged in the peer's next snapshot (at most 6 attempts).
+* **host world state** — the first joined player publishes the engine clock and weather once a
+  second; the joiner is pulled onto them (`SET_TIME_OF_DAY` only when more than ten minutes off,
+  `SET_WEATHER` on change). Both games then run the same deterministic population schedule, so
+  ambient peds, shop hours and patrols line up without any actor being streamed.
+* **reliable events** — shots, death, normalized health and damage updates are resent every 120 ms
+  until acknowledged in the peer's next snapshot (at most 6 attempts).
 * position, heading, gait, aim, weapon, frozen state, name tags, friend blips, HUD
 * character selection on both sides (John, Jack, Bonnie, Landon, Irish, Uncle, outfits)
 * mounted state, horse archetype, interpolated horse pose/velocity and rider attachment
 * headless relay server with transfer stats:
   `RDRCoopServer --host <ipv4>`, `--solo <ipv4>` (test partner), `--self-test`
 
-Replication defaults: 34 ms send interval (~29.4 Hz), 100 ms playout delay, 125 ms maximum
+Replication defaults: 34 ms send interval (~29.4 Hz), 133 ms playout delay, 125 ms maximum
 extrapolation, and a 9 m hard-snap threshold.
 
 Rough:
