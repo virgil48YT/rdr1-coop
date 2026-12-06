@@ -356,7 +356,8 @@ private:
             relayState(*peer, data);
             return;
         }
-        if (data.kind == Message::Event) {
+        if (data.kind == Message::Event || data.kind == Message::Chat ||
+            data.kind == Message::NpcHit || data.kind == Message::PlayerName) {
             const auto seatIndex = static_cast<std::size_t>(peer - peers_.data());
             auto& target = peers_[1 - seatIndex];
             if (target.confirmed) {

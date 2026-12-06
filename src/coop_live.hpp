@@ -3,6 +3,8 @@
 #include <array>
 #include <optional>
 #include <span>
+#include <string>
+#include <string_view>
 #include <vector>
 
 namespace coop::live {
@@ -27,7 +29,7 @@ inline constexpr u64 HeartbeatIntervalMs = 1000;
 // Four snapshots behind (133 ms at 30 Hz). 100 ms survived a clean LAN, but
 // jitter or a single loss pushed playback into the ceiling clamp, which read as
 // choppy motion. 133 ms still feels immediate.
-inline constexpr u64 PlayoutDelayMs = 133;
+inline constexpr u64 PlayoutDelayMs = 20;
 inline constexpr u64 ResendEventMs = 120;
 inline constexpr unsigned DoorAttempts = 6;
 // World state changes slowly (engine clock, weather), so one message a second
@@ -35,7 +37,8 @@ inline constexpr unsigned DoorAttempts = 6;
 inline constexpr u64 WorldSendIntervalMs = 1000;
 inline constexpr unsigned EventAttempts = 6;
 enum class Message : u8 {
-    Hello = 1, Welcome, Spawn, State, Event, Heartbeat, World, Door, Npc, Prop
+    Hello = 1, Welcome, Spawn, State, Event, Heartbeat, World, Door, Npc, Prop,
+    Chat, NpcHit, PlayerName
 };
 enum class Mode { Offline, Host, Guest };
 struct Character {
@@ -85,6 +88,7 @@ struct Sample {
     u16 activity{0};
     i16 weapon{NoWeapon};
     i16 mountModel{NoMount};
+    Entity mountId{};
     Pose mountPose{};
 };
 struct ReceivedSample {
@@ -116,15 +120,29 @@ struct ReceivedNpc {
     NpcSnapshot sample{};
     u64 receivedAt{};
 };
+inline constexpr std::size_t PlayerNameBytes = 24;
+inline constexpr std::size_t ChatTextBytes = 128;
+
 struct PropSnapshot {
     Entity id{};
     std::array<char, PropModelNameBytes> model{};
-    Vec origin{}, position{}, orientation{};
+    Vec origin{}, position{}, orientation{}, velocity{};
     u8 flags{}; // bit 0: moved from origin
 };
 struct ReceivedProp {
     PropSnapshot sample{};
     u64 receivedAt{};
+};
+struct ChatMessage {
+    u32 id{};
+    std::array<char, PlayerNameBytes> sender{};
+    std::array<char, ChatTextBytes> text{};
+};
+struct NpcHit {
+    u32 id{};
+    Entity npcId{};
+    u16 healthPermille{1000};
+    u8 flags{}; // bit 0: dead
 };
 struct MessageData {
     Message kind{};
@@ -140,6 +158,9 @@ struct MessageData {
     u8 npcCount{};
     std::array<PropSnapshot, PropsPerPacket> props{};
     u8 propCount{};
+    ChatMessage chat{};
+    NpcHit npcHit{};
+    std::array<char, PlayerNameBytes> playerName{};
 };
 
 inline bool knownWeapon(i16 value) {
@@ -158,7 +179,17 @@ inline const char* characterLabel(i16 model, i16 variation) {
 }
 
 inline constexpr std::size_t StampedSampleBytes =
-    4 + 2 + 2 + 2 + 2 + PoseBytes + 2 + PoseBytes;
+    4 + 2 + 2 + 2 + 2 + PoseBytes + 2 + 4 + PoseBytes;
+
+template<std::size_t N>
+inline bool validCString(const std::array<char, N>& text, bool allowEmpty = false) {
+    bool terminated{};
+    for (char character : text) {
+        if (!character) terminated = true;
+        else if (terminated || static_cast<unsigned char>(character) < 32) return false;
+    }
+    return terminated && (allowEmpty || text[0] != 0);
+}
 inline std::optional<Datagram> encode(const MessageData& data) {
     Writer writer;
     writer.put(Magic, 4); writer.put(Version, 2); writer.put(TargetBuild, 4);
@@ -192,6 +223,7 @@ inline std::optional<Datagram> encode(const MessageData& data) {
             writer.put(static_cast<u16>(sample.weapon), 2);
             for (auto byte : snapshot->view().subspan(HeaderBytes + 1)) writer.put(byte, 1);
             writer.put(static_cast<u16>(mounted ? sample.mountModel : NoMount), 2);
+            writer.put(mounted ? sample.mountId : 0u, 4);
             for (auto byte : mountSnapshot->view().subspan(HeaderBytes + 1)) writer.put(byte, 1);
         }
         writer.put(data.ackEvent, 4);
@@ -254,7 +286,7 @@ inline std::optional<Datagram> encode(const MessageData& data) {
             if (!prop.id || !terminated || !prop.model[0] || (prop.flags & ~1u)) return {};
             for (u8 previous = 0; previous < i; ++previous)
                 if (data.props[previous].id == prop.id) return {};
-            for (const auto* vector : {&prop.origin, &prop.position, &prop.orientation}) {
+            for (const auto* vector : {&prop.origin, &prop.position, &prop.orientation, &prop.velocity}) {
                 for (const auto coordinate : *vector) {
                     if (!std::isfinite(coordinate) || std::abs(coordinate) > 1048600.f) return {};
                     writer.put(std::bit_cast<u32>(coordinate), 4);
@@ -264,6 +296,23 @@ inline std::optional<Datagram> encode(const MessageData& data) {
             for (const auto character : prop.model) writer.put(static_cast<u8>(character), 1);
             writer.put(prop.flags, 1);
         }
+    } else if (data.kind == Message::Chat) {
+        if (!data.guest || !data.host || data.serial || !data.chat.id ||
+            !validCString(data.chat.sender) || !validCString(data.chat.text)) return {};
+        writer.put(data.chat.id, 4);
+        for (const auto c : data.chat.sender) writer.put(static_cast<u8>(c), 1);
+        for (const auto c : data.chat.text) writer.put(static_cast<u8>(c), 1);
+    } else if (data.kind == Message::NpcHit) {
+        if (!data.guest || !data.host || data.serial || !data.npcHit.id ||
+            !data.npcHit.npcId || data.npcHit.healthPermille > 1000 ||
+            (data.npcHit.flags & ~1u)) return {};
+        writer.put(data.npcHit.id, 4);
+        writer.put(data.npcHit.npcId, 4);
+        writer.put(data.npcHit.healthPermille, 2);
+        writer.put(data.npcHit.flags, 1);
+    } else if (data.kind == Message::PlayerName) {
+        if (!data.guest || !data.host || data.serial || !validCString(data.playerName)) return {};
+        for (const auto c : data.playerName) writer.put(static_cast<u8>(c), 1);
     }
     return writer.packet;
 }
@@ -313,6 +362,7 @@ inline std::optional<MessageData> decode(std::span<const u8> bytes) {
                     (sample.pose.flags & ~LivePoseFlags) ||
                     (mounted != (sample.pose.attachmentRevision != 0))) return {};
                 sample.mountModel = reader.scalar<i16>();
+                sample.mountId = reader.scalar<u32>();
                 for (std::size_t b = 0; b < PoseBytes; ++b) payload[b + 1] = reader.bytes[b];
                 reader.bytes = reader.bytes.subspan(PoseBytes);
                 if (!decodeSnapshot(Reader{payload}, {&sample.mountPose, 1}) ||
@@ -379,12 +429,12 @@ inline std::optional<MessageData> decode(std::span<const u8> bytes) {
         case Message::Prop: {
             if (!data.host || !data.serial || reader.bytes.empty()) return {};
             const auto count = reader.scalar<u8>();
-            constexpr std::size_t PropBytes = 4 + PropModelNameBytes + 3 * 3 * 4 + 1;
+            constexpr std::size_t PropBytes = 4 + PropModelNameBytes + 4 * 3 * 4 + 1;
             if (!count || count > PropsPerPacket ||
                 reader.bytes.size() != std::size_t(count) * PropBytes) return {};
             for (u8 i = 0; i < count; ++i) {
                 auto& prop = data.props[i];
-                for (auto* vector : {&prop.origin, &prop.position, &prop.orientation}) {
+                for (auto* vector : {&prop.origin, &prop.position, &prop.orientation, &prop.velocity}) {
                     for (auto& coordinate : *vector) {
                         coordinate = reader.scalar<float>();
                         if (!std::isfinite(coordinate) || std::abs(coordinate) > 1048600.f)
@@ -424,6 +474,32 @@ inline std::optional<MessageData> decode(std::span<const u8> bytes) {
         case Message::Heartbeat:
             if (!data.host || data.serial || !reader.bytes.empty()) return {};
             break;
+        case Message::Chat: {
+            if (!data.host || data.serial ||
+                reader.bytes.size() != 4 + PlayerNameBytes + ChatTextBytes) return {};
+            data.chat.id = reader.scalar<u32>();
+            for (auto& c : data.chat.sender) c = reader.scalar<char>();
+            for (auto& c : data.chat.text) c = reader.scalar<char>();
+            if (!data.chat.id || !validCString(data.chat.sender) ||
+                !validCString(data.chat.text)) return {};
+            break;
+        }
+        case Message::NpcHit: {
+            if (!data.host || data.serial || reader.bytes.size() != 11) return {};
+            data.npcHit.id = reader.scalar<u32>();
+            data.npcHit.npcId = reader.scalar<u32>();
+            data.npcHit.healthPermille = reader.scalar<u16>();
+            data.npcHit.flags = reader.scalar<u8>();
+            if (!data.npcHit.id || !data.npcHit.npcId ||
+                data.npcHit.healthPermille > 1000 || (data.npcHit.flags & ~1u)) return {};
+            break;
+        }
+        case Message::PlayerName: {
+            if (!data.host || data.serial || reader.bytes.size() != PlayerNameBytes) return {};
+            for (auto& c : data.playerName) c = reader.scalar<char>();
+            if (!validCString(data.playerName)) return {};
+            break;
+        }
         default: return {};
     }
     return data;
@@ -473,6 +549,12 @@ public:
     void submitWorld(const WorldState& state);
     const std::optional<WorldState>& world() const;
     u64 worldReceivedAt() const;
+    void setLocalName(std::string_view name);
+    std::string remoteName() const;
+    bool sendChat(std::string_view text);
+    std::vector<ChatMessage> takeChats();
+    bool queueNpcHit(Entity npcId, u16 healthPermille, bool dead);
+    std::vector<NpcHit> takeNpcHits();
 private:
     struct State;
     float playout(u64 now) const;

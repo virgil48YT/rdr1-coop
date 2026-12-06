@@ -94,6 +94,19 @@ struct UdpSession::State {
     std::vector<ReceivedProp> propInbox;
     u32 propSerial{}, lastPropSerial{};
     bool seenPropSerial{};
+    std::array<char, PlayerNameBytes> localName{'P','l','a','y','e','r',0};
+    std::array<char, PlayerNameBytes> remoteName{'P','l','a','y','e','r',' ','2',0};
+    bool nameDirty{true};
+    struct PendingChat { ChatMessage chat; u64 nextAt; unsigned attempts; };
+    std::vector<PendingChat> chatOutbox;
+    std::vector<ChatMessage> chatInbox;
+    u32 nextChatId{}, lastChatId{};
+    bool seenChat{};
+    struct PendingNpcHit { NpcHit hit; u64 nextAt; unsigned attempts; };
+    std::vector<PendingNpcHit> npcHitOutbox;
+    std::vector<NpcHit> npcHitInbox;
+    u32 nextNpcHitId{}, lastNpcHitId{};
+    bool seenNpcHit{};
 
     void clearPeer(bool keepGuest = true) {
         const auto previousGuest = guest;
@@ -139,6 +152,16 @@ struct UdpSession::State {
         propInbox.clear();
         propSerial = lastPropSerial = 0;
         seenPropSerial = false;
+        remoteName = {'P','l','a','y','e','r',' ','2',0};
+        nameDirty = true;
+        chatOutbox.clear();
+        chatInbox.clear();
+        nextChatId = lastChatId = 0;
+        seenChat = false;
+        npcHitOutbox.clear();
+        npcHitInbox.clear();
+        nextNpcHitId = lastNpcHitId = 0;
+        seenNpcHit = false;
         ++generation;
     }
 
@@ -279,6 +302,29 @@ struct UdpSession::State {
             lastEventId = data.event.id;
             ackEvent = data.event.id;
             inbox.push_back(data.event);
+            lastPacket = now;
+            return;
+        }
+        if (data.kind == Message::Chat) {
+            if (!seenChat || newer(data.chat.id, lastChatId)) {
+                lastChatId = data.chat.id;
+                seenChat = true;
+                chatInbox.push_back(data.chat);
+            }
+            lastPacket = now;
+            return;
+        }
+        if (data.kind == Message::NpcHit) {
+            if (!seenNpcHit || newer(data.npcHit.id, lastNpcHitId)) {
+                lastNpcHitId = data.npcHit.id;
+                seenNpcHit = true;
+                npcHitInbox.push_back(data.npcHit);
+            }
+            lastPacket = now;
+            return;
+        }
+        if (data.kind == Message::PlayerName) {
+            remoteName = data.playerName;
             lastPacket = now;
         }
     }
@@ -498,6 +544,49 @@ void UdpSession::poll(u64 now, const std::optional<Sample>& local) {
             }
             ++it;
         }
+        if (s.connected && s.nameDirty) {
+            s.nameDirty = false;
+            MessageData nameMsg{};
+            nameMsg.kind = Message::PlayerName;
+            nameMsg.guest = s.guest;
+            nameMsg.host = s.host;
+            nameMsg.playerName = s.localName;
+            s.send(s.peer, nameMsg);
+        }
+        for (auto it = s.chatOutbox.begin(); it != s.chatOutbox.end();) {
+            if (now >= it->nextAt) {
+                if (!it->attempts) {
+                    it = s.chatOutbox.erase(it);
+                    continue;
+                }
+                --it->attempts;
+                it->nextAt = now + ResendEventMs;
+                MessageData msg{};
+                msg.kind = Message::Chat;
+                msg.guest = s.guest;
+                msg.host = s.host;
+                msg.chat = it->chat;
+                s.send(s.peer, msg);
+            }
+            ++it;
+        }
+        for (auto it = s.npcHitOutbox.begin(); it != s.npcHitOutbox.end();) {
+            if (now >= it->nextAt) {
+                if (!it->attempts) {
+                    it = s.npcHitOutbox.erase(it);
+                    continue;
+                }
+                --it->attempts;
+                it->nextAt = now + ResendEventMs;
+                MessageData msg{};
+                msg.kind = Message::NpcHit;
+                msg.guest = s.guest;
+                msg.host = s.host;
+                msg.npcHit = it->hit;
+                s.send(s.peer, msg);
+            }
+            ++it;
+        }
     }
 }
 
@@ -571,6 +660,61 @@ void UdpSession::submitWorld(const WorldState& state) {
 
 const std::optional<WorldState>& UdpSession::world() const { return state_->world; }
 u64 UdpSession::worldReceivedAt() const { return state_->worldAt; }
+
+void UdpSession::setLocalName(std::string_view name) {
+    auto& s = *state_;
+    s.localName.fill(0);
+    const auto len = std::min(name.size(), PlayerNameBytes - 1);
+    for (std::size_t i = 0; i < len; ++i) {
+        const unsigned char ch = static_cast<unsigned char>(name[i]);
+        s.localName[i] = ch >= 32 ? static_cast<char>(ch) : ' ';
+    }
+    if (!s.localName[0]) {
+        const char* fallback = "Player";
+        for (std::size_t i = 0; fallback[i]; ++i) s.localName[i] = fallback[i];
+    }
+    s.nameDirty = true;
+}
+
+std::string UdpSession::remoteName() const {
+    return std::string(state_->remoteName.data());
+}
+
+bool UdpSession::sendChat(std::string_view text) {
+    auto& s = *state_;
+    if (s.mode == Mode::Offline || !s.host || text.empty()) return false;
+    ChatMessage chat{};
+    chat.id = ++s.nextChatId;
+    chat.sender = s.localName;
+    const auto len = std::min(text.size(), ChatTextBytes - 1);
+    for (std::size_t i = 0; i < len; ++i) {
+        const unsigned char ch = static_cast<unsigned char>(text[i]);
+        chat.text[i] = ch >= 32 ? static_cast<char>(ch) : ' ';
+    }
+    if (!chat.text[0]) return false;
+    s.chatOutbox.push_back({chat, 0, DoorAttempts});
+    return true;
+}
+
+std::vector<ChatMessage> UdpSession::takeChats() {
+    std::vector<ChatMessage> chats;
+    chats.swap(state_->chatInbox);
+    return chats;
+}
+
+bool UdpSession::queueNpcHit(Entity npcId, u16 healthPermille, bool dead) {
+    auto& s = *state_;
+    if (s.mode == Mode::Offline || !s.host || !npcId || healthPermille > 1000) return false;
+    NpcHit hit{++s.nextNpcHitId, npcId, healthPermille, static_cast<u8>(dead ? 1 : 0)};
+    s.npcHitOutbox.push_back({hit, 0, DoorAttempts});
+    return true;
+}
+
+std::vector<NpcHit> UdpSession::takeNpcHits() {
+    std::vector<NpcHit> hits;
+    hits.swap(state_->npcHitInbox);
+    return hits;
+}
 
 Mode UdpSession::mode() const { return state_->mode; }
 bool UdpSession::connected() const { return state_->connected; }

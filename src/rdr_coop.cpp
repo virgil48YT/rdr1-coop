@@ -110,11 +110,13 @@ constexpr UINT64 GetIndexedObjectInObjectSet = 0x50D39153, DestroyObjectSet = 0x
 constexpr UINT64 LocatePhysInsts = 0xC5E372BC, GetObjectModelName = 0x5C4262F9;
 constexpr UINT64 GetObjectPosition = 0x31201B4C, GetObjectOrientation = 0x27B7D6D6;
 constexpr UINT64 SetObjectPosition = 0xC5D796F8, SetObjectOrientation = 0xC8A4EE74;
+constexpr UINT64 GetPropVelocity = 0x5AEA8801, SetPropVelocity = 0x28425D8C;
 constexpr UINT64 CreateProp = 0xE351587D;
 }
 
 std::atomic_bool menuVisibleForInput{true};
 std::atomic_bool addressEditingForInput{};
+std::atomic_bool textInputForInput{};
 std::atomic_bool multiplayerForInput{};
 std::array<std::atomic_bool, 256> consumedMenuKeys{};
 HHOOK menuKeyboardHook{};
@@ -264,7 +266,7 @@ public:
     }
 
     void update(u64 now, const RenderPose& pose, const RenderPose* mountPose,
-                const Sample& state, Actor local,
+                const Sample& state, Actor local, Actor relayedMount,
                 Vector3 localPos, UdpSession& network, const char* tag,
                 const std::filesystem::path& path) {
         Vector3 dst{pose.position[0], pose.position[1], pose.position[2]};
@@ -343,7 +345,7 @@ public:
         }
         if (pose.attachmentRevision) {
             if (!mountPose || mountPose->model < 0 ||
-                !updateMount(now, *mountPose, attachmentChanged, local, path)) return;
+                !updateMount(now, *mountPose, relayedMount, attachmentChanged, local, path)) return;
             if (!attached_) {
                 native<void>(N::ActorMountActor, actor_, mountActor_);
                 attached_ = true;
@@ -363,76 +365,58 @@ public:
         const float vx = velocity[0] * 0.01f, vz = velocity[2] * 0.01f;
         const float speed = std::hypot(vx, vz);
         const bool crouch = (state.activity & Crouched) != 0;
-        const bool jumping = (state.activity & Jumping) != 0;
-        const float verticalGap = finite(actual) ? std::abs(actual.y - dst.y) : 0.f;
-        const bool airborne = jumping || (state.activity & Airborne) != 0 || verticalGap > 0.55f;
-        const bool moves = !airborne && speed > 0.25f && !frozen;
-        constexpr float SnapDistance = static_cast<float>(MotionHistory::TeleportDistanceMeters);
-        constexpr float ConvergeDistance = 1.8f;
-        constexpr float DriftDistance = 0.40f;
-        const float errorSquared = finite(actual) ? distanceSquared(actual, dst) : 1e9f;
-        const bool snapped = attachmentChanged || errorSquared > SnapDistance * SnapDistance;
-        if (airborne || snapped || (moves && errorSquared > ConvergeDistance * ConvergeDistance)) {
-            if (moving_ || standing_ || !airborne) {
-                native<void>(N::ClearTask, actor_);
-                if (airborne) native<void>(N::ClearMoveType, actor_);
-                moving_ = standing_ = false;
-                hasTarget_ = false;
-                nextMove_ = now;
-            }
+        const float errorSquared = finite(actual) ? distanceSquared(actual, dst) : 0.f;
+        const float errorDist = std::sqrt(errorSquared);
+        constexpr float ExtremeDesync = 25.f;
+        const bool snapped = errorSquared > ExtremeDesync * ExtremeDesync;
+        if (snapped) {
+            native<void>(N::ClearTask, actor_);
+            moving_ = standing_ = false;
+            hasTarget_ = false;
+            nextMove_ = now;
             NativeVector destination(dst);
             native<void>(N::Teleport, actor_, destination.data(), FALSE, FALSE, FALSE);
-            if (snapped && !airborne && now >= nextSnapLog_) {
+            if (now >= nextSnapLog_) {
                 nextSnapLog_ = now + 3000;
-                log(path, "replica snapped %.1f m (moves %d, speed %.2f)", std::sqrt(errorSquared),
-                    moves ? 1 : 0, speed);
+                log(path, "replica extreme resync %.1f m", errorDist);
             }
         }
-        if (!airborne) {
-            if (moving_ && !moves) {
-                native<void>(N::ClearTask, actor_);
-                native<void>(N::ClearMoveType, actor_);
-                moving_ = standing_ = false;
-                hasTarget_ = false;
-                nextMove_ = now;
-            }
-            const int gait = crouch ? 1 : speed > 3.8f ? 3 : speed > 1.65f ? 2 : 1;
-            const Vector3 lead{dst.x + vx * 0.25f, dst.y, dst.z + vz * 0.25f};
-            const bool reissue = moves && (!moving_ || gait != gait_ || !hasTarget_ ||
-                                           now >= nextMove_ ||
-                                           distanceSquared(lead, moveTarget_) > 0.15f * 0.15f);
-            if (reissue) {
-                if (standing_) native<void>(N::ClearTask, actor_);
-                NativeVector destination(lead);
-                native<void>(N::MoveTo, actor_, destination.data(), gait);
-                lastSpeed_ = std::clamp(speed, 0.4f, 9.5f);
-                native<void>(N::OverrideSpeed, actor_, lastSpeed_);
-                moveTarget_ = lead;
-                gait_ = gait;
-                hasTarget_ = true;
-                nextMove_ = now + 100;
-                standing_ = false;
-            } else if (moves && std::abs(std::clamp(speed, 0.4f, 9.5f) - lastSpeed_) > 0.15f) {
-                lastSpeed_ = std::clamp(speed, 0.4f, 9.5f);
-                native<void>(N::OverrideSpeed, actor_, lastSpeed_);
-            } else if (!moves && !aims && !snapped && now >= nextMove_ &&
-                       errorSquared > DriftDistance * DriftDistance) {
-                if (standing_) native<void>(N::ClearTask, actor_);
-                hasTarget_ = false;
-                NativeVector destination(dst);
-                native<void>(N::MoveTo, actor_, destination.data(), 1);
-                native<void>(N::OverrideSpeed, actor_, 1.4f);
-                nextMove_ = now + 150;
-                standing_ = false;
-            } else if (!moves && (snapped || aims || errorSquared <= DriftDistance * DriftDistance) &&
-                       !standing_) {
-                native<void>(N::TaskStandStill, actor_, -1.f, 0, 0);
-                standing_ = true;
-            }
+        const bool moves = !frozen && (speed > 0.25f || errorDist > 0.55f);
+        if (moving_ && !moves) {
+            native<void>(N::ClearTask, actor_);
+            native<void>(N::ClearMoveType, actor_);
+            moving_ = standing_ = false;
+            hasTarget_ = false;
+            nextMove_ = now;
+        }
+        const float desiredSpeed = std::clamp(
+            speed + (errorDist > 0.45f ? errorDist * 1.4f : 0.f), 0.6f, 10.f);
+        const int gait = crouch ? 1 : desiredSpeed > 3.8f ? 3 : desiredSpeed > 1.65f ? 2 : 1;
+        const Vector3 lead{dst.x + vx * 0.40f, dst.y, dst.z + vz * 0.40f};
+        const bool reissue = moves && (!moving_ || gait != gait_ || !hasTarget_ ||
+                                       now >= nextMove_ ||
+                                       distanceSquared(lead, moveTarget_) > 0.15f * 0.15f);
+        if (reissue) {
+            if (standing_) native<void>(N::ClearTask, actor_);
+            NativeVector destination(lead);
+            native<void>(N::MoveTo, actor_, destination.data(), gait);
+            lastSpeed_ = desiredSpeed;
+            native<void>(N::OverrideSpeed, actor_, lastSpeed_);
+            moveTarget_ = lead;
+            gait_ = gait;
+            hasTarget_ = true;
+            nextMove_ = now + 100;
+            standing_ = false;
+        } else if (moves && std::abs(desiredSpeed - lastSpeed_) > 0.15f) {
+            lastSpeed_ = desiredSpeed;
+            native<void>(N::OverrideSpeed, actor_, lastSpeed_);
+        } else if (!moves && !standing_) {
+            native<void>(N::TaskStandStill, actor_, -1.f, 0, 0);
+            standing_ = true;
         }
         moving_ = moves;
 
-        const float headingThreshold = moves && !aims ? 15.f : 0.5f;
+        const float headingThreshold = moves && !aims ? 20.f : 0.5f;
         if (!std::isfinite(lastHeading_) ||
             std::abs(std::remainder(heading - lastHeading_, 360.f)) > headingThreshold) {
             native<void>(N::SetHeading, actor_, heading, FALSE);
@@ -474,9 +458,10 @@ private:
     void clearMount() {
         if (attached_ && valid(actor_)) native<void>(N::ActorDismountNow, actor_);
         attached_ = false;
-        if (valid(mountActor_) && !native<BOOL>(N::IsPlayer, mountActor_))
+        if (ownsMount_ && valid(mountActor_) && !native<BOOL>(N::IsPlayer, mountActor_))
             native<void>(N::DestroyActor, mountActor_);
         mountActor_ = 0;
+        ownsMount_ = false;
         mountModel_ = pendingMountModel_ = -1;
         mountAttachmentRevision_ = 0;
         mountMoving_ = mountStanding_ = false;
@@ -484,13 +469,22 @@ private:
         mountHeading_ = NAN;
     }
 
-    bool updateMount(u64 now, const RenderPose& pose, bool attachmentChanged,
+    bool updateMount(u64 now, const RenderPose& pose, Actor relayedMount, bool attachmentChanged,
                      Actor local, const std::filesystem::path& path) {
         if (!knownModel(pose.model)) return false;
         Vector3 dst{pose.position[0], pose.position[1], pose.position[2]};
         if (!finite(dst) || (dst.x == 0.f && dst.y == 0.f && dst.z == 0.f))
             return false;
         const float heading = 2.f * std::atan2(pose.rotation[1], pose.rotation[3]) / Rad;
+        const bool validRelayed = valid(relayedMount) && relayedMount != local &&
+                                  relayedMount != actor_ && !native<BOOL>(N::IsPlayer, relayedMount);
+        if (validRelayed && mountActor_ != relayedMount) {
+            clearMount();
+            mountActor_ = relayedMount;
+            ownsMount_ = false;
+            mountModel_ = pose.model;
+            mountAttachmentRevision_ = pose.attachmentRevision;
+        }
         if (attachmentChanged || mountModel_ != pose.model ||
             (mountAttachmentRevision_ && mountAttachmentRevision_ != pose.attachmentRevision))
             clearMount();
@@ -498,61 +492,68 @@ private:
                             mountActor_ == actor_ || native<BOOL>(N::IsPlayer, mountActor_)))
             clearMount();
         if (!mountActor_) {
-            if (pendingMountModel_ != pose.model) {
-                pendingMountModel_ = pose.model;
-                mountRequestAt_ = now;
-                mountRetry_ = 0;
-                native<void>(N::RequestActor, int(pose.model), TRUE, FALSE);
-                log(path, "Requested remote mount model %d", pose.model);
-            }
-            if (now < mountRetry_) return false;
-            if (!native<BOOL>(N::ActorLoaded, int(pose.model), 0)) {
-                if (now - mountRequestAt_ >= StreamTimeout) {
+            if (validRelayed) {
+                mountActor_ = relayedMount;
+                ownsMount_ = false;
+                mountModel_ = pose.model;
+                mountAttachmentRevision_ = pose.attachmentRevision;
+            } else {
+                if (pendingMountModel_ != pose.model) {
+                    pendingMountModel_ = pose.model;
                     mountRequestAt_ = now;
-                    mountRetry_ = now + 1000;
+                    mountRetry_ = 0;
                     native<void>(N::RequestActor, int(pose.model), TRUE, FALSE);
-                    log(path, "Remote mount model %d streaming timeout", pose.model);
+                    log(path, "Requested remote mount model %d", pose.model);
                 }
-                return false;
-            }
-            if (!layout_ || !native<BOOL>(N::ObjectValid, layout_)) {
-                layout_ = native<Layout>(N::CreateLayout, "RDRCoopReplicaLayout");
-                if (!layout_) {
-                    mountRetry_ = now + 1000;
-                    log(path, "CREATE_LAYOUT failed while spawning remote mount");
+                if (now < mountRetry_) return false;
+                if (!native<BOOL>(N::ActorLoaded, int(pose.model), 0)) {
+                    if (now - mountRequestAt_ >= StreamTimeout) {
+                        mountRequestAt_ = now;
+                        mountRetry_ = now + 1000;
+                        native<void>(N::RequestActor, int(pose.model), TRUE, FALSE);
+                        log(path, "Remote mount model %d streaming timeout", pose.model);
+                    }
                     return false;
                 }
+                if (!layout_ || !native<BOOL>(N::ObjectValid, layout_)) {
+                    layout_ = native<Layout>(N::CreateLayout, "RDRCoopReplicaLayout");
+                    if (!layout_) {
+                        mountRetry_ = now + 1000;
+                        log(path, "CREATE_LAYOUT failed while spawning remote mount");
+                        return false;
+                    }
+                }
+                mountActor_ = native<Actor>(N::CreateActor, layout_, "RDRCoopRemoteMount",
+                    int(pose.model), Vector2{dst.x, dst.y}, dst.z, Vector2{0, heading}, 0.f);
+                if (!valid(mountActor_) || mountActor_ == local || mountActor_ == actor_ ||
+                    native<BOOL>(N::IsPlayer, mountActor_)) {
+                    mountActor_ = 0;
+                    mountRetry_ = now + 1000;
+                    log(path, "Remote mount spawn rejected for model %d", pose.model);
+                    return false;
+                }
+                ownsMount_ = true;
+                mountModel_ = pose.model;
+                mountAttachmentRevision_ = pose.attachmentRevision;
+                native<void>(N::SetDrawActor, mountActor_, TRUE);
+                native<void>(N::ClearTask, mountActor_);
+                native<void>(N::DisablePerception, mountActor_);
+                native<void>(N::TaskStandStill, mountActor_, -1.f, 0, 0);
+                mountStanding_ = true;
+                mountMoving_ = false;
+                mountHeading_ = NAN;
+                nextMountMove_ = now;
             }
-            mountActor_ = native<Actor>(N::CreateActor, layout_, "RDRCoopRemoteMount",
-                int(pose.model), Vector2{dst.x, dst.y}, dst.z, Vector2{0, heading}, 0.f);
-            if (!valid(mountActor_) || mountActor_ == local || mountActor_ == actor_ ||
-                native<BOOL>(N::IsPlayer, mountActor_)) {
-                mountActor_ = 0;
-                mountRetry_ = now + 1000;
-                log(path, "Remote mount spawn rejected for model %d", pose.model);
-                return false;
-            }
-            mountModel_ = pose.model;
-            mountAttachmentRevision_ = pose.attachmentRevision;
-            native<void>(N::SetDrawActor, mountActor_, TRUE);
-            native<void>(N::ClearTask, mountActor_);
-            native<void>(N::DisablePerception, mountActor_);
-            native<void>(N::TaskStandStill, mountActor_, -1.f, 0, 0);
-            mountStanding_ = true;
-            mountMoving_ = false;
-            mountHeading_ = NAN;
-            nextMountMove_ = now;
         }
 
         const auto actual = position(mountActor_);
         if (!finite(actual)) return false;
         const float vx = pose.velocity[0], vz = pose.velocity[2];
         const float speed = std::hypot(vx, vz);
-        const bool moves = speed > 0.30f;
-        constexpr float driftDistance = 0.45f;
         const float errorSquared = distanceSquared(actual, dst);
-        const bool snapped = errorSquared >
-            MotionHistory::TeleportDistanceMeters * MotionHistory::TeleportDistanceMeters;
+        const float errorDist = std::sqrt(errorSquared);
+        const bool moves = speed > 0.30f || errorDist > 0.8f;
+        const bool snapped = errorSquared > 25.f * 25.f;
         if (snapped) {
             native<void>(N::ClearTask, mountActor_);
             mountMoving_ = mountStanding_ = false;
@@ -562,26 +563,20 @@ private:
         }
         if (moves && (!mountMoving_ || now >= nextMountMove_)) {
             if (mountStanding_) native<void>(N::ClearTask, mountActor_);
-            NativeVector destination({dst.x + vx * 0.26f, dst.y, dst.z + vz * 0.26f});
-            const int gait = speed > 3.8f ? 3 : speed > 1.65f ? 2 : 1;
+            NativeVector destination({dst.x + vx * 0.45f, dst.y, dst.z + vz * 0.45f});
+            const float desired = std::clamp(speed + (errorDist > 0.8f ? errorDist : 0.f), 1.f, 14.f);
+            const int gait = desired > 4.5f ? 3 : desired > 2.0f ? 2 : 1;
             native<void>(N::MoveTo, mountActor_, destination.data(), gait);
-            nextMountMove_ = now + 140;
+            native<void>(N::OverrideSpeed, mountActor_, desired);
+            nextMountMove_ = now + 120;
             mountStanding_ = false;
-        } else if (!snapped && !moves && now >= nextMountMove_ &&
-                   errorSquared > driftDistance * driftDistance) {
-            if (mountStanding_) native<void>(N::ClearTask, mountActor_);
-            NativeVector destination(dst);
-            native<void>(N::MoveTo, mountActor_, destination.data(), 1);
-            nextMountMove_ = now + 200;
-            mountStanding_ = false;
-        } else if (!moves && (snapped || errorSquared <= driftDistance * driftDistance) &&
-                   !mountStanding_) {
+        } else if (!moves && !mountStanding_) {
             native<void>(N::TaskStandStill, mountActor_, -1.f, 0, 0);
             mountStanding_ = true;
         }
         mountMoving_ = moves;
         if (!std::isfinite(mountHeading_) ||
-            std::abs(std::remainder(heading - mountHeading_, 360.f)) > 0.5f) {
+            std::abs(std::remainder(heading - mountHeading_, 360.f)) > (moves ? 20.f : 0.5f)) {
             native<void>(N::SetHeading, mountActor_, heading, FALSE);
             mountHeading_ = heading;
         }
@@ -732,7 +727,7 @@ private:
     u64 respawnAt_{}, nextDiag_{}, nextSnapLog_{};
     u16 attachmentRevision_{};
     u16 mountAttachmentRevision_{};
-    bool attachmentKnown_{}, attached_{}, mountMoving_{}, mountStanding_{};
+    bool attachmentKnown_{}, attached_{}, ownsMount_{}, mountMoving_{}, mountStanding_{};
     u16 lastRemoteHealth_{1000};
 };
 
@@ -874,6 +869,12 @@ std::optional<Pose> capturePose(Actor actor, Entity id) {
 
 class NpcSynchronizer {
 public:
+    Actor actorFor(Entity id) const {
+        if (!id) return 0;
+        const auto found = replicas_.find(id);
+        return found != replicas_.end() && valid(found->second.actor) ? found->second.actor : 0;
+    }
+
     void reset() {
         for (auto& [id, npc] : replicas_) {
             (void)id;
@@ -923,9 +924,23 @@ public:
                 native<void>(N::EnableAmbientSpawning, TRUE);
                 ambientSuppressed_ = false;
             }
-            if (network.worldAuthority()) publish(local, now, network);
+            if (network.worldAuthority()) {
+                for (const auto& hit : network.takeNpcHits()) {
+                    const Actor target = static_cast<Actor>(hit.npcId);
+                    if (!target || target == local || !valid(target) ||
+                        native<BOOL>(N::IsPlayer, target))
+                        continue;
+                    setActorHealthPermille(target, hit.healthPermille, true);
+                    if ((hit.flags & NpcDead) != 0 && !native<BOOL>(N::IsDead, target))
+                        native<void>(N::KillActor, target);
+                }
+                publish(local, now, network);
+            } else {
+                network.takeNpcHits();
+            }
             return;
         }
+        network.takeNpcHits();
 
         suppressGuestAmbient(local, remotePlayer, remoteMount, now);
 
@@ -937,10 +952,10 @@ public:
                 it = replicas_.erase(it);
                 continue;
             }
-            const double renderAt = now > 250 ? double(now - 250) : 0.0;
+            const double renderAt = now > 50 ? double(now - 50) : 0.0;
             const auto pose = npc.history.sample(renderAt, 250.0);
             if (pose && ensureActor(it->first, npc, *pose, local, now, path))
-                moveActor(npc, *pose, now);
+                moveActor(it->first, npc, *pose, now, network);
             ++it;
         }
     }
@@ -1039,7 +1054,7 @@ private:
         }
         npc.actor = actor;
         native<void>(N::SetVariation, actor, int(npc.variation));
-        native<void>(N::Invulnerable, actor, TRUE);
+        native<void>(N::Invulnerable, actor, FALSE);
         native<void>(N::SetDrawActor, actor, TRUE);
         suppressAi(actor, true);
         native<void>(N::TaskStandStill, actor, -1.f, 0, 0);
@@ -1052,7 +1067,7 @@ private:
         return true;
     }
 
-    void moveActor(ReplicaNpc& npc, const RenderPose& pose, u64 now) {
+    void moveActor(Entity id, ReplicaNpc& npc, const RenderPose& pose, u64 now, UdpSession& network) {
         if (!npc.actor || !valid(npc.actor)) return;
         if (npc.killed && !npc.dead) {
             clearActor(npc);
@@ -1068,7 +1083,21 @@ private:
             }
             return;
         }
-        if (npc.health != npc.appliedHealth) {
+        const bool localDead = native<BOOL>(N::IsDead, npc.actor) != FALSE;
+        const auto localHealth = actorHealthPermille(npc.actor);
+        if (localDead) {
+            if (!npc.killed) {
+                network.queueNpcHit(id, 0, true);
+                npc.killed = true;
+                npc.appliedHealth = 0;
+            }
+            return;
+        }
+        if (localHealth && npc.appliedHealth != 0xffff && *localHealth < npc.appliedHealth) {
+            network.queueNpcHit(id, *localHealth, false);
+            npc.appliedHealth = *localHealth;
+        } else if (npc.health != npc.appliedHealth &&
+                   (npc.appliedHealth == 0xffff || npc.health < npc.appliedHealth)) {
             setActorHealthPermille(npc.actor, npc.health, false);
             npc.appliedHealth = npc.health;
         }
@@ -1081,8 +1110,8 @@ private:
         const auto actual = position(npc.actor);
         if (!finite(target) || !finite(actual)) return;
         const float errorSquared = distanceSquared(actual, target);
-        const bool snapped = errorSquared >
-            MotionHistory::TeleportDistanceMeters * MotionHistory::TeleportDistanceMeters;
+        const float errorDist = std::sqrt(errorSquared);
+        const bool snapped = errorSquared > 25.f * 25.f;
         if (snapped) {
             native<void>(N::ClearTask, npc.actor);
             NativeVector destination(target);
@@ -1093,32 +1122,26 @@ private:
         }
         const float vx = pose.velocity[0], vz = pose.velocity[2];
         const float speed = std::hypot(vx, vz);
-        const bool moving = speed > 0.3f;
+        const bool moving = speed > 0.25f || errorDist > 0.6f;
         if (moving && (!npc.moving || now >= npc.nextMove)) {
             if (npc.standing) native<void>(N::ClearTask, npc.actor);
-            const Vector3 lead{target.x + vx * 0.18f, target.y, target.z + vz * 0.18f};
-            const int gait = speed > 3.8f ? 3 : speed > 1.65f ? 2 : 1;
+            const Vector3 lead{target.x + vx * 0.35f, target.y, target.z + vz * 0.35f};
+            const float desired = std::clamp(speed + (errorDist > 0.6f ? errorDist * 1.2f : 0.f),
+                                             0.6f, 9.5f);
+            const int gait = desired > 3.8f ? 3 : desired > 1.65f ? 2 : 1;
             NativeVector destination(lead);
             native<void>(N::MoveTo, npc.actor, destination.data(), gait);
-            native<void>(N::OverrideSpeed, npc.actor, std::clamp(speed, 0.4f, 9.f));
-            npc.nextMove = now + 250;
+            native<void>(N::OverrideSpeed, npc.actor, desired);
+            npc.nextMove = now + 150;
             npc.standing = false;
-        } else if (!moving && !snapped && errorSquared > 0.45f * 0.45f &&
-                   now >= npc.nextMove) {
-            if (npc.standing) native<void>(N::ClearTask, npc.actor);
-            NativeVector destination(target);
-            native<void>(N::MoveTo, npc.actor, destination.data(), 1);
-            npc.nextMove = now + 250;
-            npc.standing = false;
-        } else if (!moving && (snapped || errorSquared <= 0.45f * 0.45f) &&
-                   !npc.standing) {
+        } else if (!moving && !npc.standing) {
             native<void>(N::TaskStandStill, npc.actor, -1.f, 0, 0);
             npc.standing = true;
         }
         npc.moving = moving;
         const float heading = 2.f * std::atan2(pose.rotation[1], pose.rotation[3]) / Rad;
         if (!std::isfinite(npc.heading) ||
-            std::abs(std::remainder(heading - npc.heading, 360.f)) > 1.f) {
+            std::abs(std::remainder(heading - npc.heading, 360.f)) > (moving ? 20.f : 1.f)) {
             native<void>(N::SetHeading, npc.actor, heading, FALSE);
             npc.heading = heading;
         }
@@ -1244,6 +1267,7 @@ public:
             replica.startOrientation = currentOrientation;
             replica.targetPosition = (sample.flags & 1u) ? sample.position : sample.origin;
             replica.targetOrientation = sample.orientation;
+            replica.targetVelocity = (sample.flags & 1u) ? sample.velocity : Vec{};
             replica.startedAt = received.receivedAt;
             replica.blending = true;
             replica.hold = (sample.flags & 1u) != 0;
@@ -1272,6 +1296,7 @@ public:
             }
             setPosition(replica.object, position);
             setOrientation(replica.object, orientation);
+            setVelocity(replica.object, replica.hold ? replica.targetVelocity : Vec{});
             if (amount >= 1.f && !replica.hold) replica.blending = false;
             ++it;
         }
@@ -1300,7 +1325,7 @@ private:
         int object{};
         Vec localPosition{}, localOrientation{};
         Vec startPosition{}, startOrientation{};
-        Vec targetPosition{}, targetOrientation{};
+        Vec targetPosition{}, targetOrientation{}, targetVelocity{};
         u64 startedAt{};
         bool blending{}, hold{};
     };
@@ -1318,6 +1343,13 @@ private:
         if (object && native<BOOL>(N::ObjectValid, object))
             native<int>(N::SetObjectOrientation, object, Vector2{orientation[0], orientation[1]},
                         orientation[2]);
+    }
+
+    static void setVelocity(int object, const Vec& velocity) {
+        if (object && native<BOOL>(N::ObjectValid, object)) {
+            NativeVector v({velocity[0], velocity[1], velocity[2]});
+            native<int>(N::SetPropVelocity, object, v.data());
+        }
     }
 
     bool ensureLayout() {
@@ -1426,6 +1458,8 @@ private:
             sample.position = moved ? current : source.origin;
             sample.orientation = moved ? currentOrientation : source.originalOrientation;
             if (moved) {
+                const auto vel = readVector(N::GetPropVelocity, object);
+                if (finite(vel)) sample.velocity = vector(vel);
                 sample.flags = 1;
                 source.moved = true;
                 source.restoreUntil = 0;
@@ -1495,6 +1529,7 @@ std::optional<Sample> capture(Actor actor, Mode mode, LocalAttachment& attachmen
         if (!mountPose) return {};
         sample.activity |= Mounted;
         sample.mountModel = mountModel;
+        sample.mountId = static_cast<Entity>(mount);
         sample.pose.attachmentRevision = attachment.revision;
         sample.mountPose = *mountPose;
         sample.mountPose.attachmentRevision = attachment.revision;
@@ -1556,6 +1591,11 @@ public:
         GetPrivateProfileStringA("Network", "Server", "127.0.0.1",
                                  server.data(), static_cast<DWORD>(server.size()), ini_.c_str());
         server_ = validSessionAddress(server.data()) ? server.data() : "127.0.0.1";
+        std::array<char, PlayerNameBytes> nameBuf{};
+        GetPrivateProfileStringA("Player", "Name", "Player",
+                                 nameBuf.data(), static_cast<DWORD>(nameBuf.size()), ini_.c_str());
+        playerName_ = nameBuf.data()[0] ? nameBuf.data() : "Player";
+        network_.setLocalName(playerName_);
         doorSyncEnabled_ = GetPrivateProfileIntA("Sync", "Doors", 0, ini_.c_str()) != 0;
         npcSyncEnabled_ = GetPrivateProfileIntA("Sync", "Npcs", 0, ini_.c_str()) != 0;
         propSyncEnabled_ = GetPrivateProfileIntA("Sync", "Props", 0, ini_.c_str()) != 0;
@@ -1622,14 +1662,18 @@ public:
         npcs_.update(npcSyncEnabled_, local, replica_.actor(), replica_.mountActor(),
                      now, network_, log_);
         props_.update(propSyncEnabled_, local, now, network_);
+        for (const auto& chat : network_.takeChats())
+            pushChat(chat.sender.data(), chat.text.data(), now);
         for (const auto& event : network_.takeEvents()) handleEvent(event, local, now);
         applyPendingDamage(local);
         publishWorld(now);
         applyWorld(now);
         if (canPlay) render(local, now);
         if (hud_) overlay(local, now);
+        renderChat(now);
         menuVisibleForInput.store(hud_, std::memory_order_relaxed);
         addressEditingForInput.store(addressDraft_.has_value(), std::memory_order_relaxed);
+        textInputForInput.store(chatOpen_ || nameDraft_.has_value(), std::memory_order_relaxed);
         multiplayerForInput.store(network_.mode() != Mode::Offline, std::memory_order_relaxed);
     }
 
@@ -1724,17 +1768,105 @@ private:
         feedback_.clear();
     }
 
+    static char asciiFromKey(DWORD key) {
+        BYTE state[256]{};
+        if (!GetKeyboardState(state)) return 0;
+        WORD ch{};
+        const UINT scan = MapVirtualKeyW(key, MAPVK_VK_TO_VSC);
+        if (ToAscii(key, scan, state, &ch, 0) != 1) return 0;
+        const char ascii = static_cast<char>(ch & 0xff);
+        return (ascii >= 32 && ascii <= 126) ? ascii : 0;
+    }
+
+    void beginNameEdit() {
+        row_ = 3;
+        nameDraft_ = playerName_;
+        replaceName_ = true;
+        feedback_.clear();
+    }
+
+    void editName(DWORD key) {
+        auto& draft = *nameDraft_;
+        if (key == VK_ESCAPE) {
+            nameDraft_.reset();
+            feedback_.clear();
+            return;
+        }
+        if (key == VK_RETURN) {
+            if (draft.empty()) {
+                feedback_ = "Enter a non-empty player name.";
+                replaceName_ = true;
+                return;
+            }
+            playerName_ = draft;
+            WritePrivateProfileStringA("Player", "Name", playerName_.c_str(), ini_.c_str());
+            network_.setLocalName(playerName_);
+            nameDraft_.reset();
+            feedback_.clear();
+            return;
+        }
+        if (key == VK_BACK) {
+            if (replaceName_) draft.clear();
+            else if (!draft.empty()) draft.pop_back();
+        } else if (const char c = asciiFromKey(key)) {
+            if (replaceName_) draft.clear();
+            if (draft.size() < PlayerNameBytes - 1) draft.push_back(c);
+        } else {
+            return;
+        }
+        replaceName_ = false;
+        feedback_.clear();
+    }
+
+    void pushChat(const char* sender, const char* text, u64 now) {
+        if (!sender || !sender[0] || !text || !text[0]) return;
+        chatLog_.push_back({sender, text, now});
+        if (chatLog_.size() > 6) chatLog_.erase(chatLog_.begin());
+    }
+
+    void editChat(DWORD key, u64 now) {
+        if (key == VK_ESCAPE) {
+            chatOpen_ = false;
+            chatDraft_.clear();
+            return;
+        }
+        if (key == VK_RETURN) {
+            if (!chatDraft_.empty()) {
+                network_.sendChat(chatDraft_);
+                pushChat(playerName_.c_str(), chatDraft_.c_str(), now);
+            }
+            chatOpen_ = false;
+            chatDraft_.clear();
+            return;
+        }
+        if (key == VK_BACK) {
+            if (!chatDraft_.empty()) chatDraft_.pop_back();
+            return;
+        }
+        if (const char c = asciiFromKey(key)) {
+            if (chatDraft_.size() < ChatTextBytes - 1) chatDraft_.push_back(c);
+        }
+    }
+
     void handleKey(DWORD key, Actor local, bool canPlay, u64 now) {
+        if (chatOpen_) { editChat(key, now); return; }
         if (key == VK_F9) {
             hud_ = !hud_;
-            if (!hud_ && addressDraft_) {
+            if (!hud_) {
                 addressDraft_.reset();
+                nameDraft_.reset();
                 feedback_.clear();
             }
             return;
         }
-        if (key == VK_F11) { hud_ = true; beginAddressEdit(); return; }
+        if (key == VK_OEM_2 && !hud_ && canPlay) {
+            chatOpen_ = true;
+            chatDraft_.clear();
+            return;
+        }
+        if (key == VK_F11) { hud_ = true; nameDraft_.reset(); beginAddressEdit(); return; }
         if (hud_ && addressDraft_) { editAddress(key); return; }
+        if (hud_ && nameDraft_) { editName(key); return; }
         if (key == VK_ESCAPE && hud_) {
             hud_ = false;
             feedback_.clear();
@@ -1743,11 +1875,12 @@ private:
         if (key == VK_F12) { cycle(local, canPlay, now); return; }
         if (!hud_) return;
         if (key == VK_UP || key == VK_DOWN || key == VK_TAB) {
-            row_ = (row_ + (key == VK_UP ? 2 : 1)) % 3;
+            row_ = (row_ + (key == VK_UP ? 3 : 1)) % 4;
         } else if (key == VK_RETURN) {
             if (row_ == 0) beginAddressEdit();
             else if (row_ == 1) toggleJoin();
-            else cycle(local, canPlay, now);
+            else if (row_ == 2) cycle(local, canPlay, now);
+            else beginNameEdit();
         }
     }
 
@@ -1955,12 +2088,16 @@ private:
             mountPose = mountHistory_.sample(tick, fraction, step);
             if (!mountPose) return;
         }
-        const auto tag = state->pose.flags & TestPartner ? "Test partner" : "Player 2";
+        const std::string remoteTag = (state->pose.flags & TestPartner)
+            ? std::string("Test partner") : network_.remoteName();
+        const char* tag = remoteTag.c_str();
         auto renderedState = *state;
         if (pose->attachmentRevision) renderedState.activity |= Mounted;
         else renderedState.activity &= static_cast<u16>(~Mounted);
+        const Actor relayedMount = renderedState.mountId
+            ? npcs_.actorFor(renderedState.mountId) : 0;
         replica_.update(now, *pose, mountPose ? &*mountPose : nullptr, renderedState,
-                        local, position(local), network_, tag, log_);
+                        local, relayedMount, position(local), network_, tag, log_);
         if (remoteHealthPending_ && replica_.actor())
             remoteHealthPending_ = !replica_.applyHealth(*remoteHealth_);
         nameTag(replica_.actor(), tag);
@@ -1971,11 +2108,11 @@ private:
         const bool online = network_.mode() != Mode::Offline;
         const char* status = hasPeer ? "CONNECTED" : network_.connected() ? "WAITING FOR PLAYER DATA" :
             online ? "CONNECTING" : network_.timedOut() ? "NO SERVER REPLY" : "OFFLINE";
-        drawRect(0.191f, 0.167f, 0.352f, 0.280f, 17, 18, 22, 221, 0.04f);
+        drawRect(0.191f, 0.186f, 0.352f, 0.318f, 17, 18, 22, 221, 0.04f);
         drawText(0.030f, 0.038f, "RDRCoop", 240, 218, 172, 255, Droid, HudTitleSize, Left);
         drawText(0.030f, 0.072f, status, 228, 223, 213, 255, Droid, HudBodySize, Left);
 
-        char address[64]{}, character[100]{}, detail[120]{};
+        char address[64]{}, character[100]{}, nameRow[64]{}, detail[120]{};
         if (addressDraft_) {
             sprintf_s(address, replaceAddress_ ? "Server IP   [%s]" : "Server IP   %s_",
                       addressDraft_->c_str());
@@ -1983,7 +2120,14 @@ private:
             sprintf_s(address, "Server IP   %s", server_.c_str());
         }
         sprintf_s(character, "Change character   %s", local ? characterName(active_) : "Loading");
-        const std::array<const char*, 3> labels{address, online ? "Disconnect" : "Join server", character};
+        if (nameDraft_) {
+            sprintf_s(nameRow, replaceName_ ? "Player Name [%s]" : "Player Name %s_",
+                      nameDraft_->c_str());
+        } else {
+            sprintf_s(nameRow, "Player Name %s", playerName_.c_str());
+        }
+        const std::array<const char*, 4> labels{
+            address, online ? "Disconnect" : "Join server", character, nameRow};
         for (std::size_t i = 0; i < labels.size(); ++i) {
             const float y = 0.114f + 0.037f * static_cast<float>(i);
             if (i == row_) drawRect(0.191f, y, 0.329f, 0.033f, 105, 78, 42, 226, 0.08f);
@@ -1993,12 +2137,12 @@ private:
         if (requested_ != NoCharacter) {
             sprintf_s(detail, "Loading %s", characterName(requested_));
         } else if (now < shotFlash_) {
-            sprintf_s(detail, "Player 2 fired");
+            sprintf_s(detail, "%s fired", network_.remoteName().c_str());
         } else if (!feedback_.empty()) {
             sprintf_s(detail, "%s", feedback_.c_str());
         } else if (hasPeer) {
             const bool bot = network_.remote()->pose.flags & TestPartner;
-            sprintf_s(detail, "%s: %s", bot ? "Test partner" : "Player 2",
+            sprintf_s(detail, "%s: %s", bot ? "Test partner" : network_.remoteName().c_str(),
                       characterLabel(remoteModel_, remoteVariation_));
         } else if (!local) {
             sprintf_s(detail, "Waiting for your Story Mode character.");
@@ -2006,15 +2150,44 @@ private:
             sprintf_s(detail, "Check the server console and its IP.");
         }
         if (detail[0])
-            drawText(0.030f, 0.220f, detail, 240, 218, 172, 255, Droid, HudBodySize, Left);
-        drawText(0.030f, 0.265f, addressDraft_ ? "Type IP    Enter  Save    Esc  Cancel" :
-                 "Up/Down  Select    Enter  Use    F9  Close",
+            drawText(0.030f, 0.258f, detail, 240, 218, 172, 255, Droid, HudBodySize, Left);
+        drawText(0.030f, 0.303f, addressDraft_ ? "Type IP    Enter  Save    Esc  Cancel" :
+                 nameDraft_ ? "Type Name    Enter  Save    Esc  Cancel" :
+                 "Up/Down  Select    Enter  Use    /  Chat    F9  Close",
                  230, 230, 230, 255, Droid, 0.020f, Left);
     }
 
+    void renderChat(u64 now) {
+        int visible = 0;
+        for (const auto& entry : chatLog_) {
+            if (chatOpen_ || now - entry.at < 12000) ++visible;
+        }
+        if (!visible && !chatOpen_) return;
+        const float baseY = 0.62f;
+        int row = 0;
+        for (const auto& entry : chatLog_) {
+            if (!chatOpen_ && now - entry.at >= 12000) continue;
+            char line[176]{};
+            sprintf_s(line, "%s: %s", entry.sender.c_str(), entry.text.c_str());
+            const float y = baseY + 0.026f * static_cast<float>(row++);
+            drawRect(0.22f, y + 0.011f, 0.40f, 0.024f, 15, 16, 20, 160, 0.04f);
+            drawText(0.028f, y, line, 245, 240, 228, 255, Droid, 0.019f, Left);
+        }
+        if (chatOpen_) {
+            const float inputY = baseY + 0.026f * static_cast<float>(row) + 0.008f;
+            drawRect(0.22f, inputY + 0.012f, 0.40f, 0.028f, 25, 22, 18, 220, 0.04f);
+            char prompt[160]{};
+            sprintf_s(prompt, "Say: %s_", chatDraft_.c_str());
+            drawText(0.028f, inputY, prompt, 255, 226, 168, 255, Droid, 0.020f, Left);
+        }
+    }
+
+    struct ChatEntry { std::string sender, text; u64 at{}; };
     std::filesystem::path log_;
-    std::string ini_, server_, feedback_;
-    std::optional<std::string> addressDraft_;
+    std::string ini_, server_, playerName_{"Player"}, feedback_;
+    std::optional<std::string> addressDraft_, nameDraft_;
+    std::string chatDraft_;
+    std::vector<ChatEntry> chatLog_;
     UdpSession network_;
     Replica replica_;
     MotionHistory history_;
@@ -2038,7 +2211,7 @@ private:
     u64 nextWorldSend_{}, nextWorldApply_{};
     int appliedWeather_{-1};
     std::size_t row_{};
-    bool hud_{true}, replaceAddress_{true}, switched_{}, lastConnected_{};
+    bool hud_{true}, replaceAddress_{true}, replaceName_{true}, chatOpen_{}, switched_{}, lastConnected_{};
     bool gameInputLocked_{}, playerWasControllable_{};
 };
 
@@ -2046,8 +2219,10 @@ std::mutex keyMutex;
 std::array<DWORD, 32> pendingKeys{};
 std::size_t queuedKeys{};
 bool menuOwnsKey(DWORD key) {
+    if (textInputForInput.load(std::memory_order_relaxed)) return true;
     if (key == VK_F9 || key == VK_F11 || key == VK_F12) return true;
     const bool menuVisible = menuVisibleForInput.load(std::memory_order_relaxed);
+    if (key == VK_OEM_2 && !menuVisible) return true;
     if (key == VK_ESCAPE) return menuVisible;
     if (!menuVisible) return false;
     if (key == VK_UP || key == VK_DOWN || key == VK_TAB || key == VK_RETURN) return true;
@@ -2076,7 +2251,8 @@ LRESULT CALLBACK menuKeyboardProc(int code, WPARAM key, LPARAM details) {
     } else if (!(flags & (ULONG_PTR{1} << 29))) {
         const auto virtualKey = static_cast<DWORD>(key);
         const bool menuVisible = menuVisibleForInput.load(std::memory_order_relaxed);
-        const bool block = menuVisible || menuOwnsKey(virtualKey);
+        const bool textInput = textInputForInput.load(std::memory_order_relaxed);
+        const bool block = menuVisible || textInput || menuOwnsKey(virtualKey);
         if (block) {
             if (menuOwnsKey(virtualKey) && !queueMenuKey(virtualKey))
                 return CallNextHookEx(nullptr, code, key, details);
