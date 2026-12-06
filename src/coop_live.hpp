@@ -18,7 +18,7 @@ inline constexpr u32 Magic = 0x31434452;
 inline constexpr u16 Version = 7;
 inline constexpr u8 SnapshotsPerPacket = 3;
 inline constexpr u8 NpcsPerPacket = 8;
-inline constexpr u64 NpcSendIntervalMs = 400;
+inline constexpr u64 NpcSendIntervalMs = 200;
 inline constexpr u8 PropsPerPacket = 3;
 inline constexpr u8 PropModelNameBytes = 96;
 inline constexpr u64 PropSendIntervalMs = 500;
@@ -60,8 +60,10 @@ inline constexpr u16 Aiming = 1, GoldWeapon = 2, Frozen = 4, TestPartner = 8;
 inline constexpr u16 LivePoseFlags = Aiming | GoldWeapon | Frozen | TestPartner;
 // Activity bits travel beside the pose so the replica can be driven by the same
 // task the peer is in instead of guessing from velocity.
-inline constexpr u16 Crouched = 1, Drawn = 2, Sprinting = 4, Mounted = 8;
-inline constexpr u16 LiveActivity = Crouched | Drawn | Sprinting | Mounted;
+inline constexpr u16 Crouched = 1, Drawn = 2, Sprinting = 4, Mounted = 8,
+                     Airborne = 16, Jumping = 32;
+inline constexpr u16 LiveActivity = Crouched | Drawn | Sprinting | Mounted |
+                                    Airborne | Jumping;
 inline constexpr i16 NoMount = -1;
 inline constexpr u8 NpcDead = 1;
 
