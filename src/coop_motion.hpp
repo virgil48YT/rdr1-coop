@@ -121,7 +121,10 @@ public:
         if (!wireLatest_ || !std::isfinite(fraction) || fraction < 0.f || fraction >= 1.f ||
             !std::isfinite(stepSeconds) || stepSeconds <= 0.f) return {};
         const auto delta = std::bit_cast<i32>(tick - *wireLatest_);
-        const double timeMs = (expandedTick_ + delta + fraction) * stepSeconds * 1000.0;
+        // Only scale the fractional step. Multiplying a large absolute tick
+        // by rounded float seconds accumulates whole seconds of error at wrap.
+        const double timeMs = (expandedTick_ + delta) * SenderTickMs +
+                              fraction * static_cast<double>(stepSeconds) * 1000.0;
         return sample(timeMs, MaximumExtrapolationMs);
     }
 

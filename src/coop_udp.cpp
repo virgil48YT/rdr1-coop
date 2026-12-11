@@ -3,7 +3,7 @@
 #include <winsock2.h>
 #include <ws2tcpip.h>
 #include <bcrypt.h>
-#include "coop_live.hpp"
+#include "coop_transport.hpp"
 #include <cmath>
 
 namespace coop::live {
@@ -27,9 +27,6 @@ u64 randomNonce() {
 }
 
 // Playout stays behind the peer tick to absorb arrival jitter.
-constexpr float TicksPerMs = 1.f / static_cast<float>(StateSendIntervalMs);
-constexpr float PlayoutLagTicks = static_cast<float>(PlayoutDelayMs) * TicksPerMs;
-
 bool acked(u32 id, u32 ack) { return id == ack || newer(ack, id); }
 }
 
@@ -68,24 +65,25 @@ struct UdpSession::State {
     u32 latest{};
     bool seen{};
 
-    // Playout anchor: anchorTick was the newest peer tick at anchorAt.
-    bool anchored{};
-    u64 anchorAt{};
-    double anchorTick{};
-
-    // Reliable events.
-    struct Pending { Event event; u64 nextAt; unsigned attempts; };
-    std::vector<Pending> outbox;
+    PlaybackClock clock;
+    u32 stream{};
+    u64 nextNameAt{};
+    RetryQueue<NpcHit> npcHitOutbox;
+    OrderedInbox<NpcHit> npcHitOrder;
+    std::vector<NpcHit> npcHitInbox;
+    u32 nextNpcHitId{};
+    RetryQueue<ChatMessage> chatOutbox;
+    OrderedInbox<ChatMessage> chatOrder;
+    std::vector<ChatMessage> chatInbox;
+    u32 nextChatId{};
+    RetryQueue<DoorDelta> doorOutbox;
+    OrderedInbox<DoorDelta> doorOrder;
+    std::vector<DoorDelta> doorInbox;
+    u32 nextDoorId{};
+    RetryQueue<Event> outbox;
+    OrderedInbox<Event> eventOrder;
     std::vector<Event> inbox;
     u32 nextEventId{};
-    u32 lastEventId{};
-    u32 ackEvent{};
-    u32 peerAck{};
-    struct PendingDoor { DoorDelta door; u64 nextAt; unsigned attempts; };
-    std::vector<PendingDoor> doorOutbox;
-    std::vector<DoorDelta> doorInbox;
-    u32 nextDoorId{}, lastDoorId{};
-    bool seenDoor{};
     std::vector<NpcSnapshot> pendingNpcs;
     std::vector<ReceivedNpc> npcInbox;
     u32 npcSerial{}, lastNpcSerial{};
@@ -97,17 +95,6 @@ struct UdpSession::State {
     std::array<char, PlayerNameBytes> localName{'P','l','a','y','e','r',0};
     std::array<char, PlayerNameBytes> remoteName{'P','l','a','y','e','r',' ','2',0};
     bool nameDirty{true};
-    struct PendingChat { ChatMessage chat; u64 nextAt; unsigned attempts; };
-    std::vector<PendingChat> chatOutbox;
-    std::vector<ChatMessage> chatInbox;
-    u32 nextChatId{}, lastChatId{};
-    bool seenChat{};
-    struct PendingNpcHit { NpcHit hit; u64 nextAt; unsigned attempts; };
-    std::vector<PendingNpcHit> npcHitOutbox;
-    std::vector<NpcHit> npcHitInbox;
-    u32 nextNpcHitId{}, lastNpcHitId{};
-    bool seenNpcHit{};
-
     void clearPeer(bool keepGuest = true) {
         const auto previousGuest = guest;
         peer = configured;
@@ -116,8 +103,13 @@ struct UdpSession::State {
         joinStarted.reset();
         guest = mode == Mode::Guest
             ? (keepGuest && previousGuest ? previousGuest : randomNonce()) : 0;
-        host = 0;
+        host = stream = 0;
         lastPacket = nextHello = nextHeartbeatAt = receiveTime = nextStateAt = 0;
+        resetStream();
+    }
+
+    void resetStream() {
+        nextStateAt = receiveTime = 0;
         stateEpoch.reset();
         lastStateSentAt.reset();
         nextWorldAt = worldAt = 0;
@@ -134,16 +126,8 @@ struct UdpSession::State {
         received.clear();
         latest = 0;
         seen = false;
-        anchored = false;
-        anchorAt = 0;
-        anchorTick = 0;
-        outbox.clear();
-        inbox.clear();
-        nextEventId = lastEventId = ackEvent = peerAck = 0;
-        doorOutbox.clear();
-        doorInbox.clear();
-        nextDoorId = lastDoorId = 0;
-        seenDoor = false;
+        clock = {};
+        nextNameAt = 0;
         pendingNpcs.clear();
         npcInbox.clear();
         npcSerial = lastNpcSerial = 0;
@@ -154,18 +138,27 @@ struct UdpSession::State {
         seenPropSerial = false;
         remoteName = {'P','l','a','y','e','r',' ','2',0};
         nameDirty = true;
-        chatOutbox.clear();
+        outbox.items.clear();
+        eventOrder = {};
+        inbox.clear();
+        nextEventId = 0;
+        doorOutbox.items.clear();
+        doorOrder = {};
+        doorInbox.clear();
+        nextDoorId = 0;
+        chatOutbox.items.clear();
+        chatOrder = {};
         chatInbox.clear();
-        nextChatId = lastChatId = 0;
-        seenChat = false;
-        npcHitOutbox.clear();
+        nextChatId = 0;
+        npcHitOutbox.items.clear();
+        npcHitOrder = {};
         npcHitInbox.clear();
-        nextNpcHitId = lastNpcHitId = 0;
-        seenNpcHit = false;
+        nextNpcHitId = 0;
         ++generation;
     }
 
-    void send(const sockaddr_in& address, const MessageData& data) {
+    void send(const sockaddr_in& address, MessageData data) {
+        data.stream = stream;
         const auto packet = encode(data);
         if (!packet) return;
         const auto result = sendto(socket, reinterpret_cast<const char*>(packet->bytes.data()),
@@ -175,24 +168,6 @@ struct UdpSession::State {
             const int why = WSAGetLastError();
             if (why != WSAEWOULDBLOCK) error = why;
         }
-    }
-
-    double tickAt(u64 now) const {
-        return anchorTick + double(now - anchorAt) * TicksPerMs;
-    }
-
-    // Apply bounded clock correction so arrival jitter does not become
-    // playback jitter.
-    void updateClock(u64 now) {
-        if (!anchored) {
-            anchored = true;
-            anchorAt = now;
-            anchorTick = latest;
-            return;
-        }
-        const double estimate = tickAt(now);
-        const double error = double(latest) - estimate;
-        anchorTick += std::clamp(error * 0.05, -0.25, 0.25);
     }
 
     void accept(const sockaddr_in& sender, const MessageData& data, u64 now) {
@@ -212,6 +187,8 @@ struct UdpSession::State {
         if (!sameEndpoint(peer, sender) || !guest || guest != data.guest) return;
         if (mode == Mode::Guest && data.kind == Message::Welcome) {
             if (host && host != data.host) return;
+            if (!host) stream = data.stream;
+            if (stream != data.stream) return;
             host = data.host;
             worldAuthority = data.serial == 1;
             lastPacket = now;
@@ -220,6 +197,11 @@ struct UdpSession::State {
             return;
         }
         if (!host || host != data.host) return;
+        if (data.stream != stream) {
+            if (mode != Mode::Guest || !newer(data.stream, stream)) return;
+            stream = data.stream;
+            resetStream();
+        }
         if (data.kind == Message::Heartbeat) {
             if (connected) lastPacket = now;
             return;
@@ -238,11 +220,7 @@ struct UdpSession::State {
             return;
         }
         if (data.kind == Message::Door) {
-            if (!seenDoor || newer(data.door.id, lastDoorId)) {
-                lastDoorId = data.door.id;
-                seenDoor = true;
-                doorInbox.push_back(data.door);
-            }
+            doorOrder.receive(data.door, now, doorInbox);
             lastPacket = now;
             return;
         }
@@ -272,7 +250,7 @@ struct UdpSession::State {
             if (data.samples[0].pose.id != expected) return;
             const auto newest = data.samples[data.count - 1].tick;
             if (seen && !newer(newest, latest)) {
-                receiveTime = lastPacket = now; // duplicate or reordered, keep the peer alive
+                lastPacket = now; // duplicate or reordered, keep the peer alive
                 return;
             }
             batch = data.samples;
@@ -288,38 +266,25 @@ struct UdpSession::State {
             seen = true;
             receiveTime = lastPacket = now;
             connected = true;
-            peerAck = data.ackEvent;
-            for (auto it = outbox.begin(); it != outbox.end();)
-                it = acked(it->event.id, peerAck) ? outbox.erase(it) : it + 1;
-            updateClock(now);
+            if (data.ackEvent && !newer(data.ackEvent, nextEventId))
+                std::erase_if(outbox.items, [&](const auto& p) {
+                    return acked(p.value.id, data.ackEvent);
+                });
+            clock.observe(latest, now);
             return;
         }
         if (data.kind == Message::Event) {
-            if (acked(data.event.id, lastEventId)) {
-                if (newer(data.event.id, ackEvent)) ackEvent = data.event.id;
-                return;
-            }
-            lastEventId = data.event.id;
-            ackEvent = data.event.id;
-            inbox.push_back(data.event);
+            eventOrder.receive(data.event, now, inbox);
             lastPacket = now;
             return;
         }
         if (data.kind == Message::Chat) {
-            if (!seenChat || newer(data.chat.id, lastChatId)) {
-                lastChatId = data.chat.id;
-                seenChat = true;
-                chatInbox.push_back(data.chat);
-            }
+            chatOrder.receive(data.chat, now, chatInbox);
             lastPacket = now;
             return;
         }
         if (data.kind == Message::NpcHit) {
-            if (!seenNpcHit || newer(data.npcHit.id, lastNpcHitId)) {
-                lastNpcHitId = data.npcHit.id;
-                seenNpcHit = true;
-                npcHitInbox.push_back(data.npcHit);
-            }
+            npcHitOrder.receive(data.npcHit, now, npcHitInbox);
             lastPacket = now;
             return;
         }
@@ -403,7 +368,7 @@ void UdpSession::poll(u64 now, const std::optional<Sample>& local) {
     auto& s = *state_;
     if (s.mode == Mode::Offline) return;
     if (s.host && now - s.lastPacket > 5000) s.clearPeer();
-    for (;;) {
+    for (unsigned budget = 256; budget; --budget) {
         std::array<u8, 512> bytes{};
         sockaddr_in from{};
         int count = sizeof(from);
@@ -456,7 +421,7 @@ void UdpSession::poll(u64 now, const std::optional<Sample>& local) {
                 state.guest = s.guest;
                 state.host = s.host;
                 state.serial = ++s.serial;
-                state.ackEvent = s.ackEvent;
+                state.ackEvent = s.eventOrder.ack();
                 state.count = s.outgoingCount;
                 for (u8 i = 0; i < s.outgoingCount; ++i)
                     state.samples[i] = s.outgoing[SnapshotsPerPacket - s.outgoingCount + i];
@@ -515,36 +480,32 @@ void UdpSession::poll(u64 now, const std::optional<Sample>& local) {
             }
             s.pendingProps.clear();
         }
-        for (auto it = s.outbox.begin(); it != s.outbox.end();) {
-            if (now >= it->nextAt) {
-                if (it->attempts == 0) {
-                    it = s.outbox.erase(it);
-                    continue;
-                }
-                --it->attempts;
-                it->nextAt = now + ResendEventMs;
-                s.send(s.peer, {Message::Event, s.guest, s.host, 0, 0, {}, 0, it->event});
-            }
-            ++it;
-        }
-        for (auto it = s.doorOutbox.begin(); it != s.doorOutbox.end();) {
-            if (now >= it->nextAt) {
-                if (!it->attempts) {
-                    it = s.doorOutbox.erase(it);
-                    continue;
-                }
-                --it->attempts;
-                it->nextAt = now + ResendEventMs;
-                MessageData door{};
-                door.kind = Message::Door;
-                door.guest = s.guest;
-                door.host = s.host;
-                door.door = it->door;
-                s.send(s.peer, door);
-            }
-            ++it;
-        }
-        if (s.connected && s.nameDirty) {
+        s.eventOrder.flush(now, s.inbox);
+        s.outbox.pump(now, [&](const Event& value) {
+            MessageData msg{Message::Event, s.guest, s.host};
+            msg.event = value;
+            s.send(s.peer, msg);
+        });
+        s.doorOrder.flush(now, s.doorInbox);
+        s.doorOutbox.pump(now, [&](const DoorDelta& value) {
+            MessageData msg{Message::Door, s.guest, s.host};
+            msg.door = value;
+            s.send(s.peer, msg);
+        });
+        s.chatOrder.flush(now, s.chatInbox);
+        s.chatOutbox.pump(now, [&](const ChatMessage& value) {
+            MessageData msg{Message::Chat, s.guest, s.host};
+            msg.chat = value;
+            s.send(s.peer, msg);
+        });
+        s.npcHitOrder.flush(now, s.npcHitInbox);
+        s.npcHitOutbox.pump(now, [&](const NpcHit& value) {
+            MessageData msg{Message::NpcHit, s.guest, s.host};
+            msg.npcHit = value;
+            s.send(s.peer, msg);
+        });
+        if (s.nameDirty || now >= s.nextNameAt) {
+            s.nextNameAt = now + 2000;
             s.nameDirty = false;
             MessageData nameMsg{};
             nameMsg.kind = Message::PlayerName;
@@ -553,48 +514,16 @@ void UdpSession::poll(u64 now, const std::optional<Sample>& local) {
             nameMsg.playerName = s.localName;
             s.send(s.peer, nameMsg);
         }
-        for (auto it = s.chatOutbox.begin(); it != s.chatOutbox.end();) {
-            if (now >= it->nextAt) {
-                if (!it->attempts) {
-                    it = s.chatOutbox.erase(it);
-                    continue;
-                }
-                --it->attempts;
-                it->nextAt = now + ResendEventMs;
-                MessageData msg{};
-                msg.kind = Message::Chat;
-                msg.guest = s.guest;
-                msg.host = s.host;
-                msg.chat = it->chat;
-                s.send(s.peer, msg);
-            }
-            ++it;
-        }
-        for (auto it = s.npcHitOutbox.begin(); it != s.npcHitOutbox.end();) {
-            if (now >= it->nextAt) {
-                if (!it->attempts) {
-                    it = s.npcHitOutbox.erase(it);
-                    continue;
-                }
-                --it->attempts;
-                it->nextAt = now + ResendEventMs;
-                MessageData msg{};
-                msg.kind = Message::NpcHit;
-                msg.guest = s.guest;
-                msg.host = s.host;
-                msg.npcHit = it->hit;
-                s.send(s.peer, msg);
-            }
-            ++it;
-        }
     }
 }
 
 bool UdpSession::queueEvent(EventKind kind, i16 first, i16 second) {
     auto& s = *state_;
     if (s.mode == Mode::Offline || !s.host) return false;
-    Event event{++s.nextEventId, kind, first, second};
-    s.outbox.push_back({event, 0, EventAttempts});
+    Event event{nextId(s.nextEventId), kind, first, second};
+    if (!validEvent(event)) return false;
+    s.nextEventId = event.id;
+    s.outbox.items.push_back({event, 0, EventAttempts});
     return true;
 }
 
@@ -605,14 +534,14 @@ std::vector<Event> UdpSession::takeEvents() {
     return events;
 }
 
-unsigned UdpSession::pendingEvents() const { return static_cast<unsigned>(state_->outbox.size()); }
+unsigned UdpSession::pendingEvents() const { return static_cast<unsigned>(state_->outbox.items.size()); }
 
 bool UdpSession::queueDoor(const DoorDelta& source) {
     auto& s = *state_;
     if (s.mode == Mode::Offline || !s.host) return false;
     DoorDelta door = source;
-    door.id = ++s.nextDoorId;
-    s.doorOutbox.push_back({door, 0, DoorAttempts});
+    door.id = s.nextDoorId = nextId(s.nextDoorId);
+    s.doorOutbox.items.push_back({door, 0, DoorAttempts});
     return true;
 }
 
@@ -684,7 +613,7 @@ bool UdpSession::sendChat(std::string_view text) {
     auto& s = *state_;
     if (s.mode == Mode::Offline || !s.host || text.empty()) return false;
     ChatMessage chat{};
-    chat.id = ++s.nextChatId;
+    chat.id = s.nextChatId = nextId(s.nextChatId);
     chat.sender = s.localName;
     const auto len = std::min(text.size(), ChatTextBytes - 1);
     for (std::size_t i = 0; i < len; ++i) {
@@ -692,7 +621,7 @@ bool UdpSession::sendChat(std::string_view text) {
         chat.text[i] = ch >= 32 ? static_cast<char>(ch) : ' ';
     }
     if (!chat.text[0]) return false;
-    s.chatOutbox.push_back({chat, 0, DoorAttempts});
+    s.chatOutbox.items.push_back({chat, 0, DoorAttempts});
     return true;
 }
 
@@ -705,8 +634,8 @@ std::vector<ChatMessage> UdpSession::takeChats() {
 bool UdpSession::queueNpcHit(Entity npcId, u16 healthPermille, bool dead) {
     auto& s = *state_;
     if (s.mode == Mode::Offline || !s.host || !npcId || healthPermille > 1000) return false;
-    NpcHit hit{++s.nextNpcHitId, npcId, healthPermille, static_cast<u8>(dead ? 1 : 0)};
-    s.npcHitOutbox.push_back({hit, 0, DoorAttempts});
+    NpcHit hit{s.nextNpcHitId = nextId(s.nextNpcHitId), npcId, healthPermille, static_cast<u8>(dead ? 1 : 0)};
+    s.npcHitOutbox.items.push_back({hit, 0, DoorAttempts});
     return true;
 }
 
@@ -736,34 +665,18 @@ std::span<const Sample> UdpSession::batch() const {
 u32 UdpSession::latestTick() const { return state_->latest; }
 u32 UdpSession::sentTick() const { return state_->outTick; }
 
-// Playback position in peer ticks, clamped to the data actually received: the
-// interpolator extrapolates a fraction of a tick, never across a whole gap.
-float UdpSession::playout(u64 now) const {
-    const auto& s = *state_;
-    if (!s.anchored || !s.seen) return 0.f;
-    float tick = static_cast<float>(s.tickAt(now) - PlayoutLagTicks);
-    if (tick < 0.f) tick = 0.f;
-    if (s.latest) {
-        const float ceiling = float(s.latest) - 0.05f;
-        if (tick > ceiling) tick = ceiling;
-        if (tick + 30.f < float(s.latest)) tick = float(s.latest) - 30.f;
-    }
-    return tick;
-}
+double UdpSession::playout(u64 now) const { return state_->clock.position(now); }
 
 u32 UdpSession::playoutTick(u64 now) const {
-    return static_cast<u32>(playout(now));
+    return static_cast<u32>(static_cast<u64>(playout(now)));
 }
 
 float UdpSession::playoutFraction(u64 now) const {
-    const float tick = playout(now);
-    return tick - std::floor(tick);
+    const double tick = playout(now);
+    return std::min(static_cast<float>(tick - std::floor(tick)), std::nextafter(1.f, 0.f));
 }
 
-unsigned UdpSession::clockDriftTicks() const {
-    const auto& s = *state_;
-    if (!s.anchored || !s.seen) return 0;
-    const double delta = double(s.latest) - s.tickAt(s.receiveTime);
-    return delta <= 0.0 ? 0u : static_cast<unsigned>(delta);
-}
+unsigned UdpSession::bufferMs() const { return state_->clock.delayMs(); }
+unsigned UdpSession::jitterMs() const { return state_->clock.jitterMs(); }
+unsigned UdpSession::clockDriftTicks() const { return state_->clock.drift(); }
 } // namespace coop::live

@@ -52,3 +52,10 @@ if(WIN32)
         target_compile_options(coop_udp PRIVATE /W4)
     endif()
 endif()
+
+add_executable(coop_transport_test src/coop_transport_test.cpp)
+add_test(NAME transport_timing_and_loss COMMAND coop_transport_test)
+# The release workflow builds coop_udp_test explicitly before invoking CTest.
+if(TARGET coop_udp_test)
+    add_dependencies(coop_udp_test coop_transport_test)
+endif()

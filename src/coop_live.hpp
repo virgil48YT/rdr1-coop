@@ -12,12 +12,14 @@ inline constexpr u16 Port = 27015;
 inline constexpr u64 ConnectTimeoutMs = 8000;
 inline constexpr u32 TargetBuild = 49788435;
 inline constexpr u32 Magic = 0x31434452;
+// v8 adds a relay stream generation to the common header.
 // v7 adds moved-prop state to v6 NPC snapshots.
 // v6 adds host-authoritative nearby NPC snapshots to v5 door sync.
 // v5 adds reliable door-state deltas to v4 mount and host-world sync.
 // v4 adds mount state and host World messages to v3 state batches.
 // v3 adds challenge-bound heartbeats and reliable health/damage events to v2.
-inline constexpr u16 Version = 7;
+inline constexpr u16 Version = 8;
+inline constexpr std::size_t LiveHeaderBytes = 35;
 inline constexpr u8 SnapshotsPerPacket = 3;
 inline constexpr u8 NpcsPerPacket = 8;
 inline constexpr u64 NpcSendIntervalMs = 200;
@@ -26,10 +28,6 @@ inline constexpr u8 PropModelNameBytes = 96;
 inline constexpr u64 PropSendIntervalMs = 500;
 inline constexpr u64 StateSendIntervalMs = SenderTickIntervalMs; // 34 ms, about 29.4 Hz
 inline constexpr u64 HeartbeatIntervalMs = 1000;
-// Four snapshots behind (133 ms at 30 Hz). 100 ms survived a clean LAN, but
-// jitter or a single loss pushed playback into the ceiling clamp, which read as
-// choppy motion. 133 ms still feels immediate.
-inline constexpr u64 PlayoutDelayMs = 20;
 inline constexpr u64 ResendEventMs = 120;
 inline constexpr unsigned DoorAttempts = 6;
 // World state changes slowly (engine clock, weather), so one message a second
@@ -79,6 +77,17 @@ struct Event {
     i16 first{NoWeapon}, second{};
     bool operator==(const Event&) const = default;
 };
+
+inline bool knownWeapon(i16 value) {
+    return value >= NoWeapon && value <= 37 && !(value >= 26 && value <= 28);
+}
+inline bool validEvent(const Event& event) {
+    if (!event.id || event.kind < EventKind::ShotFired || event.kind > EventKind::Damage)
+        return false;
+    if (event.kind == EventKind::Health || event.kind == EventKind::Damage)
+        return event.first >= 0 && event.first <= 1000 && !event.second;
+    return event.kind != EventKind::ShotFired || knownWeapon(event.first);
+}
 
 struct Sample {
     Pose pose{};
@@ -161,11 +170,9 @@ struct MessageData {
     ChatMessage chat{};
     NpcHit npcHit{};
     std::array<char, PlayerNameBytes> playerName{};
+    u32 stream{};
 };
 
-inline bool knownWeapon(i16 value) {
-    return value >= NoWeapon && value <= 37 && !(value >= 26 && value <= 28);
-}
 inline bool knownModel(i16 value) { return value >= 0 && value < 2048; }
 inline bool knownVariation(i16 value) { return value >= 0 && value <= 63; }
 inline u16 characterIndex(i16 model, i16 variation) {
@@ -196,6 +203,7 @@ inline std::optional<Datagram> encode(const MessageData& data) {
     writer.put(static_cast<u8>(data.kind), 1);
     writer.put(data.guest, 8); writer.put(data.host, 8);
     writer.put(data.serial, 4);
+    writer.put(data.stream, 4);
     if (data.kind == Message::State) {
         if (!data.count || data.count > SnapshotsPerPacket) return {};
         writer.put(data.count, 1);
@@ -210,7 +218,7 @@ inline std::optional<Datagram> encode(const MessageData& data) {
                     sample.mountPose.id != sample.pose.id ||
                     sample.mountPose.attachmentRevision != sample.pose.attachmentRevision)) ||
                 (!mounted && sample.mountModel != NoMount) ||
-                (i && sample.tick - data.samples[i - 1].tick >= 0x80000000u)) return {};
+                (i && !newer(sample.tick, data.samples[i - 1].tick))) return {};
             const auto snapshot = encodeSnapshot(0, sample.pose.id, {&sample.pose, 1});
             if (!snapshot) return {};
             const auto mountSnapshot = encodeSnapshot(0, sample.pose.id,
@@ -228,10 +236,7 @@ inline std::optional<Datagram> encode(const MessageData& data) {
         }
         writer.put(data.ackEvent, 4);
     } else if (data.kind == Message::Event) {
-        if (!data.event.id || data.event.kind < EventKind::ShotFired ||
-            data.event.kind > EventKind::Damage) return {};
-        if ((data.event.kind == EventKind::Health || data.event.kind == EventKind::Damage) &&
-            (data.event.first < 0 || data.event.first > 1000 || data.event.second)) return {};
+        if (!validEvent(data.event)) return {};
         writer.put(data.event.id, 4);
         writer.put(static_cast<u8>(data.event.kind), 1);
         writer.put(static_cast<u16>(data.event.first), 2);
@@ -318,14 +323,14 @@ inline std::optional<Datagram> encode(const MessageData& data) {
 }
 
 inline std::optional<MessageData> decode(std::span<const u8> bytes) {
-    constexpr std::size_t Header = 31;
-    if (bytes.size() < Header) return {};
+    if (bytes.size() < LiveHeaderBytes) return {};
     Reader reader{bytes};
     if (reader.get(4) != Magic || reader.get(2) != Version || reader.get(4) != TargetBuild) return {};
     MessageData data{};
     data.kind = static_cast<Message>(reader.get(1));
     data.guest = reader.get(8); data.host = reader.get(8);
     data.serial = reader.scalar<u32>();
+    data.stream = reader.scalar<u32>();
     if (!data.guest) return {};
     switch (data.kind) {
         case Message::Hello:
@@ -372,7 +377,7 @@ inline std::optional<MessageData> decode(std::span<const u8> bytes) {
                         sample.mountPose.attachmentRevision != sample.pose.attachmentRevision)) ||
                     (!mounted && sample.mountModel != NoMount)) return {};
                 if (i && sample.pose.id != data.samples[0].pose.id) return {};
-                if (i && sample.tick - data.samples[i - 1].tick >= 0x80000000u) return {};
+                if (i && !newer(sample.tick, data.samples[i - 1].tick)) return {};
                 data.samples[i] = sample;
             }
             data.ackEvent = reader.scalar<u32>();
@@ -460,15 +465,10 @@ inline std::optional<MessageData> decode(std::span<const u8> bytes) {
         case Message::Event: {
             if (!data.host || reader.bytes.size() != 9) return {};
             data.event.id = reader.scalar<u32>();
-            const auto kind = reader.scalar<u8>();
-            if (!data.event.id || kind < u8(EventKind::ShotFired) || kind > u8(EventKind::Damage))
-                return {};
-            data.event.kind = static_cast<EventKind>(kind);
+            data.event.kind = static_cast<EventKind>(reader.scalar<u8>());
             data.event.first = static_cast<i16>(reader.get(2));
             data.event.second = static_cast<i16>(reader.get(2));
-            if (data.event.kind == EventKind::ShotFired && !knownWeapon(data.event.first)) return {};
-            if ((data.event.kind == EventKind::Health || data.event.kind == EventKind::Damage) &&
-                (data.event.first < 0 || data.event.first > 1000 || data.event.second)) return {};
+            if (!validEvent(data.event)) return {};
             break;
         }
         case Message::Heartbeat:
@@ -533,6 +533,8 @@ public:
     u32 latestTick() const;
     // Monotonic sender tick of the latest state sample; this is not a packet count.
     u32 sentTick() const;
+    unsigned bufferMs() const;
+    unsigned jitterMs() const;
     unsigned clockDriftTicks() const;
     // Reliable one-shot events. Queue on the sender, drain on the receiver.
     bool queueEvent(EventKind kind, i16 first = 0, i16 second = 0);
@@ -557,7 +559,7 @@ public:
     std::vector<NpcHit> takeNpcHits();
 private:
     struct State;
-    float playout(u64 now) const;
+    double playout(u64 now) const;
     State* state_;
 };
 bool validSessionAddress(const char* address);

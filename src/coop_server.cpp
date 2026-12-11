@@ -4,6 +4,7 @@
 #include <ws2tcpip.h>
 #include <bcrypt.h>
 #include "coop_live.hpp"
+#include <charconv>
 #include <iostream>
 #include <numbers>
 #include <string>
@@ -15,13 +16,9 @@ using namespace coop::live;
 struct Peer {
     sockaddr_in address{};
     u64 guest{}, challenge{}, lastSeen{}, poseAt{};
-    u32 inbound{}, outbound{}, lastEvent{};
-    u64 received{};
-    bool confirmed{};
-    std::array<Sample, SnapshotsPerPacket> batch{};
-    u8 count{};
+    u32 outbound{}, stream{};
+    bool confirmed{}, hasState{};
     Sample latest{};
-    bool fresh{};
     std::optional<WorldState> world;
     u64 worldAt{}, worldSentAt{};
 };
@@ -136,11 +133,11 @@ public:
         for (auto& peer : peers_) {
             if (peer.guest && now - peer.lastSeen > 5000) {
                 if (peer.confirmed) std::cout << "Player disconnected." << std::endl;
-                peer = {};
+                retire(peer);
                 if (solo_) patrol_.reset();
             }
         }
-        for (;;) {
+        for (unsigned budget = 1024; budget; --budget) {
             std::array<u8, 512> bytes{};
             sockaddr_in from{};
             int addressSize = sizeof(from);
@@ -160,13 +157,13 @@ public:
         }
         for (std::size_t i = 0; i < peers_.size(); ++i) {
             auto& peer = peers_[i];
-            if (solo_ && peer.confirmed && peer.count && now - peer.poseAt < 950 &&
+            if (solo_ && peer.confirmed && peer.hasState && now - peer.poseAt < 950 &&
                 now >= nextSoloAt_) {
                 nextSoloAt_ = now + StateSendIntervalMs;
                 const auto bot = testPartner(peer.latest, patrol_, now, ++soloTick_);
                 if (bot) forward(peer, {bot->pose.id, *bot});
             }
-            if (!solo_ && i == 1) {
+            if (!solo_ && i == 1 && peer.confirmed) {
                 const auto& host = peers_[0];
                 if (!host.world || now < host.worldAt || now - host.worldAt >= 3000 ||
                     now < peer.worldSentAt) continue;
@@ -203,7 +200,7 @@ private:
         state.guest = target.guest;
         state.host = target.challenge;
         state.serial = ++target.outbound;
-        state.ackEvent = target.lastEvent;
+        state.ackEvent = data.ackEvent;
         state.count = data.count;
         for (u8 i = 0; i < data.count; ++i) {
             state.samples[i] = data.samples[i];
@@ -220,7 +217,6 @@ private:
         state.guest = peer.guest;
         state.host = peer.challenge;
         state.serial = ++peer.outbound;
-        state.ackEvent = peer.lastEvent;
         state.count = 1;
         state.samples[0] = bot.second;
         state.samples[0].pose.id = 1;
@@ -230,6 +226,20 @@ private:
     void report() {
         std::cout << "peers " << peers() << " | in " << received_ << " pkts / " << inbound_
                   << " B | out " << sent_ << " pkts / " << outbound_ << " B" << std::endl;
+    }
+
+    // A replacement partner restarts all counters, including snapshot ticks.
+    // Invalidate packets still in flight in both directions for the survivor.
+    void retire(Peer& peer) {
+        if (peer.confirmed && !solo_) {
+            auto& survivor = peers_[&peer == peers_.data() ? 1 : 0];
+            if (survivor.confirmed) {
+                ++survivor.stream;
+                survivor.hasState = false;
+                send(survivor, {Message::Heartbeat, survivor.guest, survivor.challenge});
+            }
+        }
+        peer = {};
     }
 
     void incoming(const sockaddr_in& from, const MessageData& data, u64 now) {
@@ -247,35 +257,16 @@ private:
             if (!candidate.guest && !seat) seat = &candidate;
         }
         if (data.kind == Message::Hello) {
-            if (!peer && sameAddress) {
-                peer = sameAddress;
-                if (sameGuest && sameGuest != peer) *sameGuest = {};
+            if (!peer) {
+                peer = sameGuest ? sameGuest : sameAddress ? sameAddress : seat;
+                if (!peer) return;
                 const auto nonce = challenge();
                 if (!nonce) return;
-                *peer = {};
+                retire(*peer);
                 peer->address = from;
                 peer->guest = data.guest;
                 peer->challenge = nonce;
                 peer->lastSeen = now;
-            } else if (!peer && sameGuest) {
-                peer = sameGuest;
-                // A restarted sender begins at tick zero; keep its challenge but discard old stream state.
-                const auto guest = peer->guest;
-                const auto challengeValue = peer->challenge;
-                *peer = {};
-                peer->address = from;
-                peer->guest = guest;
-                peer->challenge = challengeValue;
-                peer->lastSeen = now;
-            } else if (!peer && seat) {
-                const auto nonce = challenge();
-                if (!nonce) return;
-                *seat = {};
-                seat->address = from;
-                seat->guest = data.guest;
-                seat->challenge = nonce;
-                seat->lastSeen = now;
-                peer = seat;
             }
             if (peer) {
                 if (peer->confirmed) peer->lastSeen = now;
@@ -285,6 +276,11 @@ private:
             return;
         }
         if (!peer || !same(peer->address, from) || data.host != peer->challenge) return;
+        if (data.stream != peer->stream) {
+            if (data.kind == Message::Heartbeat)
+                send(*peer, {Message::Heartbeat, peer->guest, peer->challenge});
+            return;
+        }
         if (data.kind == Message::Heartbeat) {
             peer->lastSeen = now;
             send(*peer, {Message::Heartbeat, peer->guest, peer->challenge, 0, 0, {}, 0, {}});
@@ -300,76 +296,40 @@ private:
             peer->worldAt = now;
             return;
         }
-        if (data.kind == Message::Door) {
-            confirm(*peer, now);
-            const auto seatIndex = static_cast<std::size_t>(peer - peers_.data());
-            auto& target = peers_[1 - seatIndex];
-            if (target.confirmed) {
-                MessageData relay = data;
-                relay.guest = target.guest;
-                relay.host = target.challenge;
-                send(target, relay);
-            }
-            return;
-        }
-        if (data.kind == Message::Npc) {
-            confirm(*peer, now);
-            if (peer == peers_.data()) {
-                auto& target = peers_[1];
-                if (target.confirmed) {
-                    MessageData relay = data;
-                    relay.guest = target.guest;
-                    relay.host = target.challenge;
-                    send(target, relay);
-                }
-            }
-            return;
-        }
-        if (data.kind == Message::Prop) {
-            confirm(*peer, now);
-            if (peer == peers_.data()) {
-                auto& target = peers_[1];
-                if (target.confirmed) {
-                    MessageData relay = data;
-                    relay.guest = target.guest;
-                    relay.host = target.challenge;
-                    send(target, relay);
-                }
-            }
-            return;
-        }
         if (data.kind == Message::State) {
             if (!data.count) return;
-            if (peer->count && !newer(data.samples[data.count - 1].tick,
-                                      peer->batch[peer->count - 1].tick)) {
+            if (peer->hasState && !newer(data.samples[data.count - 1].tick, peer->latest.tick)) {
                 peer->lastSeen = now;
                 return;
             }
             confirm(*peer, now);
-            peer->batch = data.samples;
-            peer->count = data.count;
+            peer->hasState = true;
             peer->latest = data.samples[data.count - 1];
             peer->latest.pose.flags &= static_cast<u16>(~TestPartner);
             peer->poseAt = now;
-            peer->inbound = data.serial;
-            peer->lastEvent = data.ackEvent;
             relayState(*peer, data);
             return;
         }
-        if (data.kind == Message::Event || data.kind == Message::Chat ||
-            data.kind == Message::NpcHit || data.kind == Message::PlayerName) {
-            const auto seatIndex = static_cast<std::size_t>(peer - peers_.data());
-            auto& target = peers_[1 - seatIndex];
-            if (target.confirmed) {
-                MessageData relay = data;
-                relay.guest = target.guest;
-                relay.host = target.challenge;
-                relay.serial = 0;
-                relay.ackEvent = target.lastEvent;
-                send(target, relay);
-            }
-            peer->lastSeen = now;
+        switch (data.kind) {
+            case Message::Npc:
+            case Message::Prop:
+                if (peer != peers_.data()) return;
+                break;
+            case Message::Door:
+            case Message::Chat:
+            case Message::Event:
+            case Message::NpcHit:
+            case Message::PlayerName:
+                break;
+            default: return;
         }
+        confirm(*peer, now);
+        auto& target = peers_[peer == peers_.data() ? 1 : 0];
+        if (!target.confirmed) return;
+        auto relay = data;
+        relay.guest = target.guest;
+        relay.host = target.challenge;
+        send(target, relay);
     }
 
     void confirm(Peer& peer, u64 now) {
@@ -382,7 +342,8 @@ private:
         peer.lastSeen = now;
     }
 
-    void send(const Peer& peer, const MessageData& message) {
+    void send(const Peer& peer, MessageData message) {
+        message.stream = peer.stream;
         const auto bytes = encode(message);
         if (!bytes) return;
         ++sent_;
@@ -481,7 +442,7 @@ int test(bool solo) {
         if (!doorRelayed) return 9;
         NpcSnapshot npc{};
         npc.id = 0x1240;
-        npc.model = Characters[0].model;
+        npc.model = static_cast<i16>(Characters[0].model);
         npc.healthPermille = 800;
         npc.pose.id = npc.id;
         npc.pose.rotation = packRotation({0.f, 0.f, 0.f, 1.f}).value();
@@ -530,6 +491,23 @@ int test(bool solo) {
             Sleep(1);
         }
         if (!propRelayed) return 13;
+
+        // A one-way event must be acknowledged by the recipient, well before
+        // retry expiry. Echoing the sender's ack would leave this pending.
+        if (!second.queueEvent(EventKind::Health, 860, 0) ||
+            !second.sendChat("on my way") || !second.queueNpcHit(23, 725, false)) return 14;
+        for (u64 now = 4900; now < 5250; now += 20) {
+            first.poll(now, left);
+            second.poll(now, right);
+            server.tick(now);
+            Sleep(1);
+        }
+        auto events = first.takeEvents();
+        auto chats = first.takeChats();
+        auto hits = first.takeNpcHits();
+        if (second.pendingEvents() || events.size() != 1 || events.front().first != 860 ||
+            chats.size() != 1 || std::string_view(chats.front().text.data()) != "on my way" ||
+            hits.size() != 1 || hits.front().npcId != 23) return 15;
     }
     return 0;
 }
@@ -541,7 +519,7 @@ int reconnectTest() {
         !first.open(Mode::Guest, "127.0.0.1", server.port())) return 21;
 
     Sample left{};
-    left.model = Characters[0].model;
+    left.model = static_cast<i16>(Characters[0].model);
     left.pose.id = 2;
     left.pose.rotation = packRotation({0.f, 0.f, 0.f, 1.f}).value();
     if (!quantizePosition({-20.f, 1.f, 7.f}, left.pose.cell, left.pose.positionCm)) return 22;
@@ -552,6 +530,7 @@ int reconnectTest() {
     }
     if (!first.connected() || first.remote() || server.peers() != 1) return 23;
 
+    first.setLocalName("River");
     first.close();
     if (!first.open(Mode::Guest, "127.0.0.1", server.port())) return 24;
     for (u64 now = 6600; now <= 7300; now += 33) {
@@ -563,7 +542,7 @@ int reconnectTest() {
 
     if (!second.open(Mode::Guest, "127.0.0.1", server.port())) return 26;
     Sample right = left;
-    right.model = Characters[2].model;
+    right.model = static_cast<i16>(Characters[2].model);
     if (!quantizePosition({-18.f, 1.f, 7.f}, right.pose.cell, right.pose.positionCm)) return 27;
     for (u64 now = 7400; now <= 9000; now += 33) {
         first.poll(now, left);
@@ -576,6 +555,22 @@ int reconnectTest() {
     if (server.peers() != 2 || !first.remote() || !second.remote() ||
         first.remote()->model != right.model || second.remote()->model != left.model ||
         first.remote()->pose.positionCm == left.pose.positionCm) return 28;
+    if (second.remoteName() != "River") return 29;
+
+    const auto previous = first.generation();
+    const auto oldTick = first.latestTick();
+    second.close();
+    if (!second.open(Mode::Guest, "127.0.0.1", server.port())) return 30;
+    right.model = 646;
+    for (u64 now = 9100; now < 9600; now += 20) {
+        first.poll(now, left);
+        second.poll(now, right);
+        server.tick(now);
+        Sleep(1);
+    }
+    if (first.generation() == previous || !first.remote() || !second.remote() ||
+        first.latestTick() >= oldTick || first.remote()->model != right.model ||
+        !first.worldAuthority() || second.worldAuthority()) return 31;
     return 0;
 }
 }
@@ -600,7 +595,13 @@ int main(int argc, char** argv) {
             mode = std::string(arg);
             if (i + 1 < argc && argv[i + 1][0] != '-') address = argv[++i];
         } else if (arg == "--port" && i + 1 < argc) {
-            port = static_cast<u16>(std::stoi(argv[++i]));
+            const std::string_view value(argv[++i]);
+            const auto end = value.data() + value.size();
+            const auto parsed = std::from_chars(value.data(), end, port);
+            if (parsed.ec != std::errc{} || parsed.ptr != end || !port) {
+                std::cerr << "Port must be an integer from 1 to 65535.\n";
+                return 6;
+            }
         } else {
             std::cerr << "usage: RDRCoopServer [--host <ipv4> | --solo <ipv4>] [--port N] | --self-test\n";
             return 6;

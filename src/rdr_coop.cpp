@@ -1963,7 +1963,7 @@ private:
             case EventKind::Died:
                 log(log_, "Peer died");
                 feedback_ = "Player 2 is down.";
-                remoteHealth_ = 0;
+                remoteHealth_ = u16{0};
                 remoteHealthPending_ = !replica_.applyHealth(0);
                 break;
             default: break;
@@ -2110,6 +2110,12 @@ private:
             online ? "CONNECTING" : network_.timedOut() ? "NO SERVER REPLY" : "OFFLINE";
         drawRect(0.191f, 0.186f, 0.352f, 0.318f, 17, 18, 22, 221, 0.04f);
         drawText(0.030f, 0.038f, "RDRCoop", 240, 218, 172, 255, Droid, HudTitleSize, Left);
+        char summary[96]{};
+        if (hasPeer) {
+            sprintf_s(summary, "CONNECTED   Buffer %u ms   Jitter %u ms",
+                      network_.bufferMs(), network_.jitterMs());
+            status = summary;
+        }
         drawText(0.030f, 0.072f, status, 228, 223, 213, 255, Droid, HudBodySize, Left);
 
         char address[64]{}, character[100]{}, nameRow[64]{}, detail[120]{};

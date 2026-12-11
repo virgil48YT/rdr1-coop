@@ -366,8 +366,8 @@ int main() {
     ordered.samples[1].tick = 8;
     auto reordered = encode(ordered);
     if (!reordered) return 19;
-    reordered->bytes[32] = 8;
-    reordered->bytes[32 + StampedSampleBytes] = 7;
+    reordered->bytes[LiveHeaderBytes + 1] = 8;
+    reordered->bytes[LiveHeaderBytes + 1 + StampedSampleBytes] = 7;
     if (decode(reordered->view())) {
         std::cerr << "Out-of-order packet was accepted\n";
         return 20;
