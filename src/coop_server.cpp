@@ -128,6 +128,18 @@ public:
     u16 port() const { return port_; }
     int error() const { return error_; }
 
+    void run() {
+        for (;;) {
+            tick(GetTickCount64());
+            // Wake on the first datagram, even between housekeeping ticks.
+            fd_set readable{};
+            FD_SET(socket_, &readable);
+            timeval timeout{0, 33000};
+            if (select(0, &readable, nullptr, nullptr, &timeout) == SOCKET_ERROR)
+                Sleep(1);
+        }
+    }
+
     void tick(u64 now) {
         now_ = now;
         for (auto& peer : peers_) {
@@ -194,7 +206,7 @@ private:
     void relayState(Peer& source, const MessageData& data) {
         const auto sourceIndex = static_cast<std::size_t>(&source - peers_.data());
         auto& target = peers_[1 - sourceIndex];
-        if (!target.confirmed) return;
+        if (!target.confirmed || target.guest == source.guest) return;
         MessageData state{};
         state.kind = Message::State;
         state.guest = target.guest;
@@ -325,7 +337,7 @@ private:
         }
         confirm(*peer, now);
         auto& target = peers_[peer == peers_.data() ? 1 : 0];
-        if (!target.confirmed) return;
+        if (!target.confirmed || target.guest == peer->guest) return;
         auto relay = data;
         relay.guest = target.guest;
         relay.host = target.challenge;
@@ -623,10 +635,7 @@ int main(int argc, char** argv) {
         if (!solo)
             std::cout << "Players connect using this PC's LAN/Radmin IPv4; allow inbound UDP "
                       << server.port() << " through the firewall." << std::endl;
-        for (;;) {
-            server.tick(GetTickCount64());
-            Sleep(33);
-        }
+        server.run();
     }
 
     int lastFailure = 0;
@@ -671,9 +680,6 @@ int main(int argc, char** argv) {
         if (!solo)
             std::cout << "Remote players enter this PC's LAN/Radmin IPv4 in RDRCoop.ini or the "
                          "HUD and need UDP " << server.port() << " allowed through the firewall.\n";
-        for (;;) {
-            server.tick(GetTickCount64());
-            Sleep(33);
-        }
+        server.run();
     }
 }

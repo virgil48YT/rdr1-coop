@@ -93,7 +93,21 @@ public:
         const float t = static_cast<float>((timeMs - before->timeMs) /
                                            (after->timeMs - before->timeMs));
         for (std::size_t i = 0; i < 3; ++i) {
-            rendered.position[i] = std::lerp(rendered.position[i], end.position[i], t);
+            // Blend with endpoint velocities when they agree with the chord.
+            // Limit tangents so packet gaps and turns cannot overshoot either pose.
+            const float start = rendered.position[i];
+            const float delta = end.position[i] - start;
+            const float seconds = static_cast<float>((after->timeMs - before->timeMs) / 1000.0);
+            float value = std::lerp(start, end.position[i], t);
+            if (seconds <= 0.25f && std::abs(delta) > 0.001f &&
+                (std::abs(rendered.velocity[i]) + std::abs(end.velocity[i])) > 0.01f) {
+                const auto tangent = [&](float speed) {
+                    return std::clamp(speed * seconds / delta, 0.f, 2.f) * delta;
+                };
+                value += t * (1.f - t) * ((1.f - t) * (tangent(rendered.velocity[i]) - delta) -
+                                          t * (tangent(end.velocity[i]) - delta));
+            }
+            rendered.position[i] = value;
             rendered.velocity[i] = std::lerp(rendered.velocity[i], end.velocity[i], t);
         }
 

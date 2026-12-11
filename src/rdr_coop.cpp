@@ -4,7 +4,7 @@
 #include <types.h>
 #include <enums.h>
 
-#include "coop_live.hpp"
+#include "coop_replication.hpp"
 #include "rdr_native_vector.hpp"
 #include <cstdio>
 #include <cstring>
@@ -72,6 +72,7 @@ constexpr UINT64 WeaponInHand = 0xA4B2016D, HasWeapon = 0x0D47CFBD;
 constexpr UINT64 GiveWeapon = 0x6AA0EAF2, PutWeaponInHand = 0x8F4B473D, RemoveWeapon = 0xCB017277;
 constexpr UINT64 IsGold = 0x6DBD1DDB, SetGold = 0xAE44869D;
 constexpr UINT64 AddBlip = 0xEFB9362F, BlipValid = 0xDCC10BA9, RemoveBlip = 0xD8C3C1CD;
+constexpr UINT64 ActorHeight = 0xE173CE48;
 constexpr UINT64 BlipName = 0xDC249B12, Project = 0xBB3CDF72;
 constexpr UINT64 IsPaused = 0x57246C02, UnpauseGame = 0x0BF2CD82;
 constexpr UINT64 CutscenePlaying = 0xA61FA36B;
@@ -87,9 +88,8 @@ constexpr UINT64 TaskCrouch = 0x616C803C, TaskDrawWeapon = 0xDB5F6B35;
 // Intent-driven locomotion: the replica runs the engine's own movement task,
 // so its walk cycle is produced by the game instead of reconstructed from
 // teleports. TASK_OVERRIDE_SET_MOVESPEED_ABSOLUTE holds its ground speed at the
-// peer's, and the anim phase lock keeps the stride running across updates.
+// peer's while steering corrects position drift.
 constexpr UINT64 OverrideSpeed = 0xCE843315, ClearMoveType = 0x9B9C8628;
-constexpr UINT64 AnimPhaseLock = 0xB03616C2, ReleasePhaseLock = 0xAEBAE989;
 // Host world state: the engine clock as an opaque Time handle, applied verbatim,
 // plus minutes only to decide whether a correction is worth a visible jump.
 constexpr UINT64 GetTimeOfDay = 0x4E1DE7A5, SetTimeOfDay = 0xAD03186C;
@@ -101,7 +101,7 @@ constexpr UINT64 DoorOpening = 0x52BB0836, DoorClosed = 0x48659CD7, DoorClosing 
 constexpr UINT64 SetDoorLock = 0x184924E2;
 constexpr UINT64 OpenDoorDirection = 0xAACB4435, SetDoorCurrentSpeed = 0x5BCFC899;
 constexpr UINT64 CloseDoor = 0x075B1736, CloseDoorFast = 0xFEEC0767;
-constexpr UINT64 EnableAmbientSpawning = 0xA8ADCAEB, DestroyAmbientActors = 0xB09D5B43;
+constexpr UINT64 EnableAmbientSpawning = 0xA8ADCAEB;
 constexpr UINT64 KillActor = 0x8B08ECA2;
 constexpr UINT64 CreateVolumeInLayout = 0xA17311E4, IsVolumeValid = 0xBC33CEB5;
 constexpr UINT64 DestroyVolume = 0x8CAB944F, CreateObjectSet = 0x921B5F2B;
@@ -295,12 +295,16 @@ public:
         if (!actor_ && now < respawnAt_) return;
         if (!actor_ || model_ != state.model) {
             if (solo) dst = patrolGround(dst, localPos.y);
-            if (!load(now, state.model, state.variation, dst, heading, local, tag, path)) return;
+            if (!load(now, state.model, state.variation, dst, heading, local, path)) return;
         } else if (variation_ != state.variation) {
             // An outfit change is a variation write, not a respawn: the actor,
             // its blip, its weapon and its task state all survive it.
             native<void>(N::SetVariation, actor_, int(state.variation));
             variation_ = state.variation;
+        }
+        if (blip_ && blipLabel_ != tag && native<BOOL>(N::BlipValid, blip_)) {
+            blipLabel_ = tag;
+            native<void>(N::BlipName, blip_, blipLabel_.c_str());
         }
         if (now >= nextDiag_) {
             nextDiag_ = now + 5000;
@@ -361,13 +365,12 @@ public:
         if (attached_ || mountActor_) clearMount();
         const bool aims = (pose.flags & Aiming) && state.weapon >= 0;
         const bool frozen = (pose.flags & Frozen) != 0;
-        const auto& velocity = state.pose.velocityCms;
-        const float vx = velocity[0] * 0.01f, vz = velocity[2] * 0.01f;
-        const float speed = std::hypot(vx, vz);
+        if (!finite(actual)) return;
+        const float vx = pose.velocity[0], vz = pose.velocity[2];
         const bool crouch = (state.activity & Crouched) != 0;
-        const float errorSquared = finite(actual) ? distanceSquared(actual, dst) : 0.f;
+        const float errorSquared = distanceSquared(actual, dst);
         const float errorDist = std::sqrt(errorSquared);
-        constexpr float ExtremeDesync = 25.f;
+        constexpr float ExtremeDesync = 9.f;
         const bool snapped = errorSquared > ExtremeDesync * ExtremeDesync;
         if (snapped) {
             native<void>(N::ClearTask, actor_);
@@ -381,7 +384,9 @@ public:
                 log(path, "replica extreme resync %.1f m", errorDist);
             }
         }
-        const bool moves = !frozen && (speed > 0.25f || errorDist > 0.55f);
+        const auto drive = steer(snapped ? 0.f : dst.x - actual.x, snapped ? 0.f : dst.z - actual.z,
+                                 vx, vz, moving_, false, frozen);
+        const bool moves = drive.moving;
         if (moving_ && !moves) {
             native<void>(N::ClearTask, actor_);
             native<void>(N::ClearMoveType, actor_);
@@ -389,13 +394,13 @@ public:
             hasTarget_ = false;
             nextMove_ = now;
         }
-        const float desiredSpeed = std::clamp(
-            speed + (errorDist > 0.45f ? errorDist * 1.4f : 0.f), 0.6f, 10.f);
-        const int gait = crouch ? 1 : desiredSpeed > 3.8f ? 3 : desiredSpeed > 1.65f ? 2 : 1;
-        const Vector3 lead{dst.x + vx * 0.40f, dst.y, dst.z + vz * 0.40f};
-        const bool reissue = moves && (!moving_ || gait != gait_ || !hasTarget_ ||
-                                       now >= nextMove_ ||
-                                       distanceSquared(lead, moveTarget_) > 0.15f * 0.15f);
+        const float desiredSpeed = drive.speed;
+        const bool sprint = (state.activity & Sprinting) || desiredSpeed > 3.8f;
+        const int gait = crouch ? 1 : sprint ? 3 : desiredSpeed > 1.65f ? 2 : 1;
+        const Vector3 lead{dst.x + drive.x, dst.y, dst.z + drive.z};
+        const bool reissue = moves && (!moving_ || !hasTarget_ ||
+            (now >= nextMove_ && (gait != gait_ || distanceSquared(lead, moveTarget_) > 0.01f ||
+                                 now >= nextMove_ + 300)));
         if (reissue) {
             if (standing_) native<void>(N::ClearTask, actor_);
             NativeVector destination(lead);
@@ -405,7 +410,7 @@ public:
             moveTarget_ = lead;
             gait_ = gait;
             hasTarget_ = true;
-            nextMove_ = now + 100;
+            nextMove_ = now + 75;
             standing_ = false;
         } else if (moves && std::abs(desiredSpeed - lastSpeed_) > 0.15f) {
             lastSpeed_ = desiredSpeed;
@@ -416,7 +421,7 @@ public:
         }
         moving_ = moves;
 
-        const float headingThreshold = moves && !aims ? 20.f : 0.5f;
+        const float headingThreshold = moves && !aims ? 6.f : 0.5f;
         if (!std::isfinite(lastHeading_) ||
             std::abs(std::remainder(heading - lastHeading_, 360.f)) > headingThreshold) {
             native<void>(N::SetHeading, actor_, heading, FALSE);
@@ -549,11 +554,10 @@ private:
         const auto actual = position(mountActor_);
         if (!finite(actual)) return false;
         const float vx = pose.velocity[0], vz = pose.velocity[2];
-        const float speed = std::hypot(vx, vz);
-        const float errorSquared = distanceSquared(actual, dst);
-        const float errorDist = std::sqrt(errorSquared);
-        const bool moves = speed > 0.30f || errorDist > 0.8f;
-        const bool snapped = errorSquared > 25.f * 25.f;
+        const bool snapped = distanceSquared(actual, dst) > 12.f * 12.f;
+        const auto drive = steer(snapped ? 0.f : dst.x - actual.x, snapped ? 0.f : dst.z - actual.z,
+                                 vx, vz, mountMoving_, true, false);
+        const bool moves = drive.moving;
         if (snapped) {
             native<void>(N::ClearTask, mountActor_);
             mountMoving_ = mountStanding_ = false;
@@ -563,12 +567,12 @@ private:
         }
         if (moves && (!mountMoving_ || now >= nextMountMove_)) {
             if (mountStanding_) native<void>(N::ClearTask, mountActor_);
-            NativeVector destination({dst.x + vx * 0.45f, dst.y, dst.z + vz * 0.45f});
-            const float desired = std::clamp(speed + (errorDist > 0.8f ? errorDist : 0.f), 1.f, 14.f);
+            NativeVector destination({dst.x + drive.x, dst.y, dst.z + drive.z});
+            const float desired = drive.speed;
             const int gait = desired > 4.5f ? 3 : desired > 2.0f ? 2 : 1;
             native<void>(N::MoveTo, mountActor_, destination.data(), gait);
             native<void>(N::OverrideSpeed, mountActor_, desired);
-            nextMountMove_ = now + 120;
+            nextMountMove_ = now + 85;
             mountStanding_ = false;
         } else if (!moves && !mountStanding_) {
             native<void>(N::TaskStandStill, mountActor_, -1.f, 0, 0);
@@ -598,7 +602,7 @@ private:
         weapon_ = NoWeapon;
         aiming_ = gold_ = moving_ = crouched_ = drawn_ = false;
         standing_ = false;
-        hasTarget_ = phaseLocked_ = false;
+        hasTarget_ = false;
         gait_ = 1;
         moveTarget_ = {};
         nextAim_ = nextEquip_ = nextMove_ = nextPosture_ = nextDraw_ = 0;
@@ -607,7 +611,7 @@ private:
     }
 
     bool load(u64 now, i16 model, i16 variation, Vector3 dst, float heading, Actor local,
-              const char* tag, const std::filesystem::path& path) {
+              const std::filesystem::path& path) {
         const char* label = characterLabel(model, variation);
         if (model != pendingModel_) {
             pendingModel_ = model;
@@ -674,7 +678,7 @@ private:
         moving_ = false;
         standing_ = true;
         blip_ = native<Blip>(N::AddBlip, actor_, FriendBlip, 0.9f, 2, 0);
-        if (blip_ && native<BOOL>(N::BlipValid, blip_)) native<void>(N::BlipName, blip_, tag);
+        blipLabel_.clear();
         respawnAt_ = 0;
         nextDiag_ = now + 5000;
         log(path, "Spawned %s (%d / %d) as handle %d, blip %d", label,
@@ -708,6 +712,7 @@ private:
     Actor actor_{};
     Actor mountActor_{};
     Blip blip_{};
+    std::string blipLabel_;
     Layout layout_{};
     i16 model_{-1}, variation_{-1}, pendingModel_{-1};
     i16 mountModel_{-1}, pendingMountModel_{-1};
@@ -715,9 +720,9 @@ private:
     i16 weapon_{NoWeapon};
     bool alternate_{}, aiming_{}, gold_{}, moving_{}, standing_{}, crouched_{}, drawn_{};
     // Intent replication: the task target last issued to the replica, and the
-    // gait and phase state it was issued with.
+    // gait it was issued with.
     Vector3 moveTarget_{};
-    bool hasTarget_{}, phaseLocked_{};
+    bool hasTarget_{};
     int gait_{1};
     float lastSpeed_{};
     float lastHeading_{NAN};
@@ -885,7 +890,7 @@ public:
             native<void>(N::DestroyLayout, layout_);
         layout_ = 0;
         nextScan_ = 0;
-        nextCleanup_ = 0;
+        lastNpcAt_ = 0;
         if (ambientSuppressed_) {
             native<void>(N::EnableAmbientSpawning, TRUE);
             ambientSuppressed_ = false;
@@ -895,10 +900,12 @@ public:
     void update(bool enabled, Actor local, Actor remotePlayer, Actor remoteMount,
                 u64 now, UdpSession& network, const std::filesystem::path& path) {
         if (!enabled) {
+            if (!replicas_.empty()) reset();
             if (ambientSuppressed_) {
                 native<void>(N::EnableAmbientSpawning, TRUE);
                 ambientSuppressed_ = false;
             }
+            network.takeNpcHits();
             network.takeNpcs();
             return;
         }
@@ -914,7 +921,7 @@ public:
             }
             if (!npc.history.push(static_cast<double>(received.receivedAt),
                                   sample.pose, sample.model)) continue;
-            npc.lastReceived = received.receivedAt;
+            lastNpcAt_ = npc.lastReceived = received.receivedAt;
             npc.health = sample.healthPermille;
             npc.dead = (sample.flags & NpcDead) != 0;
         }
@@ -927,14 +934,14 @@ public:
             if (network.worldAuthority()) {
                 for (const auto& hit : network.takeNpcHits()) {
                     const Actor target = static_cast<Actor>(hit.npcId);
-                    if (!target || target == local || !valid(target) ||
+                    if (reservedActor(target, local, remotePlayer, remoteMount) || !valid(target) ||
                         native<BOOL>(N::IsPlayer, target))
                         continue;
                     setActorHealthPermille(target, hit.healthPermille, true);
                     if ((hit.flags & NpcDead) != 0 && !native<BOOL>(N::IsDead, target))
                         native<void>(N::KillActor, target);
                 }
-                publish(local, now, network);
+                publish(local, remotePlayer, remoteMount, now, network);
             } else {
                 network.takeNpcHits();
             }
@@ -942,7 +949,13 @@ public:
         }
         network.takeNpcHits();
 
-        suppressGuestAmbient(local, remotePlayer, remoteMount, now);
+        // Avoid deleting mission actors and locally owned horses. Suppress
+        // new ambient spawns only while host samples are actually arriving.
+        const bool suppress = lastNpcAt_ && now - lastNpcAt_ < 1800;
+        if (ambientSuppressed_ != suppress) {
+            native<void>(N::EnableAmbientSpawning, BOOL(!suppress));
+            ambientSuppressed_ = suppress;
+        }
 
         for (auto it = replicas_.begin(); it != replicas_.end();) {
             auto& npc = it->second;
@@ -952,7 +965,12 @@ public:
                 it = replicas_.erase(it);
                 continue;
             }
-            const double renderAt = now > 50 ? double(now - 50) : 0.0;
+            if (npc.actor && npc.actor == remoteMount && network.remote() &&
+                network.remote()->mountId == it->first) {
+                ++it; // The rider stream owns movement while mounted.
+                continue;
+            }
+            const double renderAt = now > NpcSendIntervalMs ? double(now - NpcSendIntervalMs) : 0.0;
             const auto pose = npc.history.sample(renderAt, 250.0);
             if (pose && ensureActor(it->first, npc, *pose, local, now, path))
                 moveActor(it->first, npc, *pose, now, network);
@@ -971,7 +989,7 @@ private:
         bool dead{}, killed{}, moving{}, standing{true};
     };
 
-    void publish(Actor local, u64 now, UdpSession& network) {
+    void publish(Actor local, Actor remotePlayer, Actor remoteMount, u64 now, UdpSession& network) {
         if (!local || !valid(local) || now < nextScan_) return;
         nextScan_ = now + NpcSendIntervalMs;
         const auto center = position(local);
@@ -983,7 +1001,8 @@ private:
         nearby.reserve(24);
         for (int i = 0; i < count; ++i) {
             const Actor actor = handles[static_cast<std::size_t>(i)];
-            if (!actor || actor == local || !valid(actor) || native<BOOL>(N::IsPlayer, actor))
+            if (reservedActor(actor, local, remotePlayer, remoteMount) ||
+                !valid(actor) || native<BOOL>(N::IsPlayer, actor))
                 continue;
             const auto point = position(actor);
             if (!finite(point)) continue;
@@ -1110,8 +1129,7 @@ private:
         const auto actual = position(npc.actor);
         if (!finite(target) || !finite(actual)) return;
         const float errorSquared = distanceSquared(actual, target);
-        const float errorDist = std::sqrt(errorSquared);
-        const bool snapped = errorSquared > 25.f * 25.f;
+        const bool snapped = errorSquared > 12.f * 12.f;
         if (snapped) {
             native<void>(N::ClearTask, npc.actor);
             NativeVector destination(target);
@@ -1121,13 +1139,13 @@ private:
             npc.nextMove = now;
         }
         const float vx = pose.velocity[0], vz = pose.velocity[2];
-        const float speed = std::hypot(vx, vz);
-        const bool moving = speed > 0.25f || errorDist > 0.6f;
+        const auto drive = steer(snapped ? 0.f : target.x - actual.x, snapped ? 0.f : target.z - actual.z,
+                                 vx, vz, npc.moving, false, false);
+        const bool moving = drive.moving;
         if (moving && (!npc.moving || now >= npc.nextMove)) {
             if (npc.standing) native<void>(N::ClearTask, npc.actor);
-            const Vector3 lead{target.x + vx * 0.35f, target.y, target.z + vz * 0.35f};
-            const float desired = std::clamp(speed + (errorDist > 0.6f ? errorDist * 1.2f : 0.f),
-                                             0.6f, 9.5f);
+            const Vector3 lead{target.x + drive.x, target.y, target.z + drive.z};
+            const float desired = drive.speed;
             const int gait = desired > 3.8f ? 3 : desired > 1.65f ? 2 : 1;
             NativeVector destination(lead);
             native<void>(N::MoveTo, npc.actor, destination.data(), gait);
@@ -1165,45 +1183,10 @@ private:
         npc.killed = false;
     }
 
-    bool ownsActor(Actor actor) const {
-        for (const auto& [id, npc] : replicas_) {
-            (void)id;
-            if (npc.actor == actor) return true;
-        }
-        return false;
-    }
-
-    void suppressGuestAmbient(Actor local, Actor remotePlayer, Actor remoteMount, u64 now) {
-        if (!ambientSuppressed_) {
-            native<void>(N::EnableAmbientSpawning, FALSE);
-            native<int>(N::DestroyAmbientActors);
-            ambientSuppressed_ = true;
-        }
-        if (!local || !valid(local) || now < nextCleanup_) return;
-        nextCleanup_ = now + 250;
-        const auto center = position(local);
-        if (!finite(center)) return;
-        const Actor localMount = native<BOOL>(N::IsRiding, local)
-            ? native<Actor>(N::GetActorsHorse, local) : 0;
-        std::array<int, 256> handles{};
-        const auto found = worldGetAllActors(handles.data(), static_cast<int>(handles.size()));
-        const auto count = std::clamp(found, 0, static_cast<int>(handles.size()));
-        for (int i = 0; i < count; ++i) {
-            const Actor actor = handles[static_cast<std::size_t>(i)];
-            if (!actor || !valid(actor) || actor == local || actor == localMount ||
-                actor == remotePlayer || actor == remoteMount ||
-                native<BOOL>(N::IsPlayer, actor) || ownsActor(actor))
-                continue;
-            const auto point = position(actor);
-            if (!finite(point) || distanceSquared(point, center) > 85.f * 85.f) continue;
-            native<void>(N::DestroyActor, actor);
-        }
-    }
-
     std::unordered_map<Entity, ReplicaNpc> replicas_;
     Layout layout_{};
     u64 nextScan_{};
-    u64 nextCleanup_{};
+    u64 lastNpcAt_{};
     bool ambientSuppressed_{};
 };
 
@@ -1276,6 +1259,11 @@ public:
         for (auto it = replicas_.begin(); it != replicas_.end();) {
             auto& replica = it->second;
             if (!native<BOOL>(N::ObjectValid, replica.object)) {
+                it = replicas_.erase(it);
+                continue;
+            }
+            // Release physics when the host stops reporting this prop.
+            if (now - replica.startedAt > 4 * PropSendIntervalMs) {
                 it = replicas_.erase(it);
                 continue;
             }
@@ -1561,25 +1549,33 @@ std::optional<Sample> capture(Actor actor, Mode mode, LocalAttachment& attachmen
     return sample;
 }
 
-void nameTag(Actor actor, const char* text) {
-    if (!valid(actor)) return;
+void nameTag(Actor actor, Actor local, const char* text) {
+    if (!valid(actor) || actor == local || native<BOOL>(N::IsPlayer, actor) ||
+        native<BOOL>(N::IsDead, actor) || !text || !*text) return;
     auto head = position(actor);
-    head.y += 1.95f;
     const auto cam = native<Cam>(N::Camera);
     if (!cam || !finite(head)) return;
     const auto origin = readVector(N::CameraPosition, cam);
     const auto forward = readVector(N::CameraDirection, cam);
-    const auto dot = (head.x - origin.x) * forward.x + (head.y - origin.y) * forward.y +
-                     (head.z - origin.z) * forward.z;
-    if (!std::isfinite(dot) || dot <= 0.f) return;
+    if (!finite(origin) || !finite(forward) || distanceSquared(head, origin) > 65.f * 65.f) return;
+    const float measured = native<float>(N::ActorHeight, actor);
+    float height = measured >= 1.2f && measured <= 2.2f ? measured : 1.78f;
+    if (native<BOOL>(N::IsRiding, actor)) height = 1.05f;
+    else if (native<BOOL>(N::IsCrouching, actor)) height = std::min(height, 1.25f);
+    head.y += height;
+    const auto depth = (head.x - origin.x) * forward.x + (head.y - origin.y) * forward.y +
+                       (head.z - origin.z) * forward.z;
+    if (!(depth > 0.4f)) return;
     float x = NAN, y = NAN;
     NativeVector point(head);
-    native<void>(N::Project, point.data(), &x, &y);
-    if (!std::isfinite(x) || !std::isfinite(y) || x < 0.f || x > 1.f || y < 0.025f || y > 1.f)
-        return;
-    x = std::clamp(x, 0.041f, 0.959f);
-    y = std::min(y, 0.979f);
-    drawRect(x, y, 0.078f, 0.035f, 18, 19, 21, 184, 0.12f);
+    if (!native<int>(N::Project, point.data(), &x, &y)) return;
+    // A small screen-space gap stays consistent even at arm's length.
+    y -= 0.022f;
+    const float width = std::clamp(0.014f + 0.008f * static_cast<float>(std::strlen(text)),
+                                   0.054f, 0.20f);
+    if (!std::isfinite(x) || !std::isfinite(y) || x < width / 2 || x > 1.f - width / 2 ||
+        y < 0.02f || y > 0.96f) return;
+    drawRect(x, y, width, 0.031f, 18, 19, 21, 174, 0.12f);
     drawText(x, y - 0.013f, text, 255, 246, 224, 255, Droid, NameTagSize, Center);
 }
 
@@ -1609,7 +1605,12 @@ public:
     void frame(std::span<const DWORD> keys, u64 now) {
         const Actor local = playerActor();
         const bool cutscene = local && native<BOOL>(N::CutscenePlaying);
-        const bool paused = native<BOOL>(N::IsPaused) != FALSE;
+        bool paused = native<BOOL>(N::IsPaused) != FALSE;
+        // Raw game input can bypass the menu hook. Resume only live gameplay.
+        if (paused && network_.connected() && local && !cutscene) {
+            native<void>(N::UnpauseGame);
+            paused = native<BOOL>(N::IsPaused) != FALSE;
+        }
         const bool canPlay = local && !cutscene && !paused;
         const auto previous = active_;
         if (local) {
@@ -1623,7 +1624,8 @@ public:
             const bool dead = native<BOOL>(N::IsDead, local) != FALSE;
             if (dead && !localDead_) network_.queueEvent(EventKind::Died, 0, 0);
             localDead_ = dead;
-            if (network_.connected() && now >= nextShotEvent_ && weaponDrawn(local) &&
+            if (!hud_ && !chatOpen_ && canPlay && network_.connected() &&
+                now >= nextShotEvent_ && weaponDrawn(local) &&
                 native<BOOL>(N::LeftMouse)) {
                 const auto weapon = native<int>(N::WeaponInHand, local);
                 if (knownWeapon(static_cast<i16>(weapon))) {
@@ -1679,7 +1681,7 @@ public:
 
 private:
     void updatePlayerControlLock(bool hasPlayer, bool paused) {
-        const bool shouldLock = paused && hasPlayer;
+        const bool shouldLock = hasPlayer && (paused || hud_ || chatOpen_);
         if (shouldLock) {
             if (!gameInputLocked_) {
                 playerWasControllable_ =
@@ -1867,8 +1869,8 @@ private:
         if (key == VK_F11) { hud_ = true; nameDraft_.reset(); beginAddressEdit(); return; }
         if (hud_ && addressDraft_) { editAddress(key); return; }
         if (hud_ && nameDraft_) { editName(key); return; }
-        if (key == VK_ESCAPE && hud_) {
-            hud_ = false;
+        if (key == VK_ESCAPE && (hud_ || network_.mode() != Mode::Offline)) {
+            hud_ = !hud_;
             feedback_.clear();
             return;
         }
@@ -1952,6 +1954,10 @@ private:
                 }
                 break;
             case EventKind::Health:
+                if (event.first > 0 && remoteHealth_ && !*remoteHealth_) {
+                    replica_.reset();
+                    feedback_.clear();
+                }
                 remoteHealth_ = static_cast<u16>(event.first);
                 remoteHealthPending_ = !replica_.applyHealth(*remoteHealth_);
                 break;
@@ -1971,12 +1977,12 @@ private:
     }
 
     void syncHealth(Actor local, u64 now) {
-        if (!network_.connected()) {
+        if (!network_.connected() || !network_.remote()) {
             localHealthKnown_ = false;
             nextHealthAt_ = 0;
             return;
         }
-        const auto health = actorHealthPermille(local);
+        const auto health = localDead_ ? std::optional<u16>{u16{0}} : actorHealthPermille(local);
         if (!health || (localHealthKnown_ && *health == localHealth_ && now < nextHealthAt_))
             return;
         if (network_.queueEvent(EventKind::Health, static_cast<i16>(*health), 0)) {
@@ -1991,10 +1997,7 @@ private:
             pendingDamage_.reset();
     }
 
-    // Host world state: the clock and weather the joiner is pulled onto. They
-    // seed the same deterministic population system on both machines, which is
-    // how ambient peds, shop hours and patrols line up without any actor being
-    // streamed - the script-layer equivalent of RAGE's host data sync.
+    // The host periodically corrects the guest clock and weather.
     void publishWorld(u64 now) {
         if (!network_.worldAuthority() || !network_.connected() || now < nextWorldSend_)
             return;
@@ -2010,9 +2013,11 @@ private:
 
     void applyWorld(u64 now) {
         const auto& world = network_.world();
-        if (!world || now - network_.worldReceivedAt() > 5000 || now < nextWorldApply_) return;
+        if (network_.worldAuthority() || !world || now - network_.worldReceivedAt() > 5000 || now < nextWorldApply_) return;
         nextWorldApply_ = now + 1000;
-        if (int(world->weather) != appliedWeather_) {
+        if (int(world->weather) != appliedWeather_ ||
+            (now >= weatherRecheck_ && native<int>(N::GetWeather) != int(world->weather))) {
+            weatherRecheck_ = now + 5000;
             native<void>(N::SetWeather, int(world->weather), 3);
             appliedWeather_ = int(world->weather);
             log(log_, "World sync: weather %d", appliedWeather_);
@@ -2021,9 +2026,7 @@ private:
         const int localMinutes = native<int>(N::TimeMinutes, native<int>(N::GetTimeOfDay));
         if (hostMinutes < 0 || hostMinutes >= 1440 || localMinutes < 0 || localMinutes >= 1440)
             return;
-        // Under ten minutes of drift is not worth a visible sky jump; the clock
-        // only needs to agree well enough to seed the same population schedule.
-        if (std::abs(std::remainder(float(hostMinutes - localMinutes), 1440.f)) <= 10.f) return;
+        if (std::abs(std::remainder(float(hostMinutes - localMinutes), 1440.f)) <= 2.f) return;
         native<void>(N::SetTimeOfDay, int(world->timeOfDay));
         log(log_, "World sync: clock %02d:%02d (was %02d:%02d)", hostMinutes / 60,
             hostMinutes % 60, localMinutes / 60, localMinutes % 60);
@@ -2033,7 +2036,10 @@ private:
         if (generation_ != network_.generation()) {
             replica_.reset();
             history_ = {};
+            timeline_ = {};
             mountHistory_ = {};
+            appliedWeather_ = -1;
+            nextWorldSend_ = nextWorldApply_ = 0;
             doors_.reset();
             npcs_.reset();
             props_.reset();
@@ -2054,12 +2060,14 @@ private:
         for (const auto& received : network_.takeReceived()) {
             const auto& sample = received.sample;
             if (remoteModel_ != sample.model) {
+                timeline_ = {};
                 history_ = {};
                 mountHistory_ = {};
                 remoteModel_ = sample.model;
             }
             remoteVariation_ = sample.variation;
             if (history_.push(sample.tick, sample.pose)) {
+                timeline_.push(sample);
                 serial_ = sample.tick;
                 if (sample.activity & Mounted)
                     mountHistory_.push(sample.tick, sample.mountPose, sample.mountModel);
@@ -2081,7 +2089,7 @@ private:
         const auto tick = network_.playoutTick(now);
         const auto fraction = network_.playoutFraction(now);
         const auto step = static_cast<float>(StateSendIntervalMs) / 1000.f;
-        const auto pose = history_.sample(tick, fraction, step);
+        auto pose = history_.sample(tick, fraction, step);
         if (!pose) return;
         std::optional<RenderPose> mountPose;
         if (pose->attachmentRevision) {
@@ -2091,16 +2099,30 @@ private:
         const std::string remoteTag = (state->pose.flags & TestPartner)
             ? std::string("Test partner") : network_.remoteName();
         const char* tag = remoteTag.c_str();
-        auto renderedState = *state;
+        const auto* timed = timeline_.at(tick);
+        if (!timed) return;
+        auto renderedState = *timed;
+        if (now - network_.receivedAt() > 250) {
+            pose->velocity = {};
+            if (mountPose) mountPose->velocity = {};
+            renderedState.activity &= static_cast<u16>(~Sprinting);
+        }
         if (pose->attachmentRevision) renderedState.activity |= Mounted;
         else renderedState.activity &= static_cast<u16>(~Mounted);
         const Actor relayedMount = renderedState.mountId
             ? npcs_.actorFor(renderedState.mountId) : 0;
+        if (remoteHealth_ && !*remoteHealth_) {
+            if (replica_.actor() && !valid(replica_.actor())) replica_.reset();
+            return;
+        }
+        const auto previousActor = replica_.actor();
         replica_.update(now, *pose, mountPose ? &*mountPose : nullptr, renderedState,
                         local, relayedMount, position(local), network_, tag, log_);
-        if (remoteHealthPending_ && replica_.actor())
+        if (replica_.actor() && remoteHealth_ &&
+            (remoteHealthPending_ || previousActor != replica_.actor()))
             remoteHealthPending_ = !replica_.applyHealth(*remoteHealth_);
-        nameTag(replica_.actor(), tag);
+        if (!hud_ && now - network_.receivedAt() < 350)
+            nameTag(replica_.actor(), local, tag);
     }
 
     void overlay(Actor local, u64 now) {
@@ -2198,6 +2220,7 @@ private:
     Replica replica_;
     MotionHistory history_;
     MotionHistory mountHistory_;
+    PlayerTimeline timeline_;
     DoorSynchronizer doors_;
     NpcSynchronizer npcs_;
     PropSynchronizer props_;
@@ -2214,7 +2237,7 @@ private:
     u64 nextHealthAt_{}, nextShotEvent_{}, shotFlash_{}, nextShotLog_{};
     bool localDead_{}, localHealthKnown_{}, remoteHealthPending_{};
     bool doorSyncEnabled_{}, npcSyncEnabled_{}, propSyncEnabled_{};
-    u64 nextWorldSend_{}, nextWorldApply_{};
+    u64 nextWorldSend_{}, nextWorldApply_{}, weatherRecheck_{};
     int appliedWeather_{-1};
     std::size_t row_{};
     bool hud_{true}, replaceAddress_{true}, replaceName_{true}, chatOpen_{}, switched_{}, lastConnected_{};
@@ -2229,7 +2252,7 @@ bool menuOwnsKey(DWORD key) {
     if (key == VK_F9 || key == VK_F11 || key == VK_F12) return true;
     const bool menuVisible = menuVisibleForInput.load(std::memory_order_relaxed);
     if (key == VK_OEM_2 && !menuVisible) return true;
-    if (key == VK_ESCAPE) return menuVisible;
+    if (key == VK_ESCAPE) return menuVisible || multiplayerForInput.load(std::memory_order_relaxed);
     if (!menuVisible) return false;
     if (key == VK_UP || key == VK_DOWN || key == VK_TAB || key == VK_RETURN) return true;
     if (!addressEditingForInput.load(std::memory_order_relaxed)) return false;
@@ -2260,6 +2283,7 @@ LRESULT CALLBACK menuKeyboardProc(int code, WPARAM key, LPARAM details) {
         const bool textInput = textInputForInput.load(std::memory_order_relaxed);
         const bool block = menuVisible || textInput || menuOwnsKey(virtualKey);
         if (block) {
+            if (virtualKey == VK_ESCAPE && (flags & (ULONG_PTR{1} << 30))) return 1;
             if (menuOwnsKey(virtualKey) && !queueMenuKey(virtualKey))
                 return CallNextHookEx(nullptr, code, key, details);
             consumedMenuKeys[keyCode].store(true, std::memory_order_relaxed);

@@ -17,10 +17,22 @@ three together. Older builds will time out. Back up your saves before testing.
 4. Use **F9** to edit your name and **/** for chat. To test alone, start
    `RDRCoopServer.exe --solo 127.0.0.1` instead and join `127.0.0.1`.
 
+## Multiplayer controls and sync
+
+During a co-op session, **Esc** opens the co-op panel while the world keeps running.
+Closing the panel restores player control. Disconnect before using the Story Mode
+pause menu. Time continues while editing a message.
+
+Use this build on both PCs and restart the relay to pick up the timing changes.
+The host filters both players and the remote mount out of NPC scans so the
+guest does not see their own character mirrored back. NPC sync suppresses new
+ambient spawns while receiving host updates and leaves existing actors intact.
+Pre-existing local NPCs may still differ between PCs.
+
 ## Connection quality
 
 The F9 panel shows the target playback buffer and estimated packet timing jitter.
-On a steady link the buffer covers two snapshots (68 ms). It grows up to 170 ms as
+On a steady link the buffer covers one and a half snapshots (51 ms). It grows up to 170 ms as
 arrival times vary. Jitter measures variation in snapshot timing, not round-trip ping.
 
 Each snapshot packet includes up to two earlier samples. Events, chat, doors and NPC
@@ -44,13 +56,13 @@ Names refresh every two seconds so late joiners can see them.
   cleared, and an indefinite stand-still task holds the remote actor when it has no replicated
   movement; locomotion still uses scripted movement tasks.
 * **host world state** — the first joined player publishes the engine clock and weather once a
-  second; the joiner is pulled onto them (`SET_TIME_OF_DAY` only when more than ten minutes off,
+  second; the joiner is pulled onto them (`SET_TIME_OF_DAY` only when more than two minutes off,
   `SET_WEATHER` on change). The games still simulate ambient populations independently.
 * **toggleable door deltas** — nearby doors are sampled by world-position probes; only observed
   lock/open changes are sent, with repeated UDP delivery and local echo suppression. Disabled by
   default; add `[Sync]` / `Doors=1` to `<game>/RDRCoop.ini` to enable.
 * **toggleable NPC snapshots** — the first connected player is assigned world authority and
-  publishes nearby actors enumerated by `worldGetAllActors` every 400 ms (55 m interest radius,
+  publishes nearby actors enumerated by `worldGetAllActors` every 200 ms (55 m interest radius,
   at most 24 actors). The peer creates AI-suppressed replicas and interpolates their poses.
   Disabled by default; enable with `Npcs=1` in the same `[Sync]` section.
 * **toggleable prop deltas** — the world authority scans a 55 m volume every 500 ms and sends
@@ -66,7 +78,7 @@ Names refresh every two seconds so late joiners can see them.
   `RDRCoopServer --host [bind-ipv4]` (defaults to all interfaces),
   `--solo 127.0.0.1` (test partner), `--self-test`
 
-Replication defaults: 34 ms send interval (~29.4 Hz), 68�170 ms target delay and a 9 m
+Replication defaults: 34 ms send interval (~29.4 Hz), 51 to 170 ms target delay and a 9 m
 threshold for resetting motion history.
 
 ## Limitations
@@ -142,7 +154,7 @@ Controls:
 | `F12` | cycle your character |
 | `Up` / `Down` / `Tab` | move the selection |
 | `Enter` | edit IP / join / use selection |
-| `Esc` | cancel IP editing or close the HUD |
+| `Esc` | cancel editing or toggle the co-op HUD while online. Disconnect for normal pause. |
 
 While the HUD is visible, keyboard and mouse input are reserved and player control is disabled
 so game binds do not also fire; the previous controllable state is restored when hidden. Press

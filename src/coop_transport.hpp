@@ -2,6 +2,38 @@
 #include "coop_live.hpp"
 
 namespace coop::live {
+// A scan spans several UDP packets. Accept late chunks for other entities
+// without rewinding an entity already updated by a more recent scan.
+class SnapshotWindow {
+    struct Chunk {
+        u32 serial{};
+        std::array<Entity, NpcsPerPacket> ids{};
+    };
+    static_assert(PropsPerPacket <= NpcsPerPacket);
+    std::array<Chunk, 32> chunks_{};
+    u32 newest_{};
+public:
+    bool accept(u32 serial, Entity id) {
+        if (!serial || !id) return false;
+        if (!newest_ || newer(serial, newest_)) newest_ = serial;
+        if (newest_ - serial >= chunks_.size()) return false;
+        for (const auto& chunk : chunks_) {
+            if (!chunk.serial || newest_ - chunk.serial >= chunks_.size() ||
+                newer(serial, chunk.serial)) continue;
+            if (std::find(chunk.ids.begin(), chunk.ids.end(), id) != chunk.ids.end()) return false;
+        }
+        auto& current = chunks_[serial % chunks_.size()];
+        if (current.serial != serial) current = Chunk{serial};
+        for (auto& slot : current.ids) {
+            if (!slot) {
+                slot = id;
+                return true;
+            }
+        }
+        return false;
+    }
+};
+
 // Sender ticks are modular. Keep the render cursor in double precision on an
 // expanded timeline so long sessions retain sub-frame precision across wrap.
 class PlaybackClock {
@@ -21,7 +53,7 @@ public:
             latest_ += advance;
             const double error = latest_ - delay() - cursor_;
             if (error > 12.0) cursor_ = latest_ - delay();
-            else cursor_ += std::clamp(error * 0.1, 0.0, 0.25);
+            else cursor_ += std::clamp(error * 0.05, 0.0, 0.1);
             // Slow down to refill a depleted buffer without stepping backwards.
             rate_ = std::clamp(1.0 + error * 0.08, 0.9, 1.05);
         }
@@ -39,8 +71,8 @@ public:
         return static_cast<unsigned>(std::abs(latest_ - delay() - cursor_));
     }
 private:
-    static constexpr double BaseDelay = 2.0;
-    double delay() const { return std::min(BaseDelay + 2.0 * jitter_, 5.0); }
+    static constexpr double BaseDelay = 1.5;
+    double delay() const { return std::min(BaseDelay + 1.5 * jitter_, 5.0); }
     bool started_{};
     u32 wire_{};
     u64 at_{};
