@@ -12,20 +12,24 @@ inline constexpr u16 Port = 27015;
 inline constexpr u64 ConnectTimeoutMs = 8000;
 inline constexpr u32 TargetBuild = 49788435;
 inline constexpr u32 Magic = 0x31434452;
+// v9 carries timed reactions, shot targets and NPC activity.
 // v8 adds a relay stream generation to the common header.
 // v7 adds moved-prop state to v6 NPC snapshots.
 // v6 adds host-authoritative nearby NPC snapshots to v5 door sync.
 // v5 adds reliable door-state deltas to v4 mount and host-world sync.
 // v4 adds mount state and host World messages to v3 state batches.
 // v3 adds challenge-bound heartbeats and reliable health/damage events to v2.
-inline constexpr u16 Version = 8;
+inline constexpr u16 Version = 9;
 inline constexpr std::size_t LiveHeaderBytes = 35;
 inline constexpr u8 SnapshotsPerPacket = 3;
 inline constexpr u8 NpcsPerPacket = 8;
-inline constexpr u64 NpcSendIntervalMs = 200;
+inline constexpr std::size_t MaxNearbyNpcs = 48;
+inline constexpr float InterestMeters = 85.f;
+static_assert(LiveHeaderBytes + 1 + NpcsPerPacket * (17 + PoseBytes) <= 512);
+inline constexpr u64 NpcSendIntervalMs = 100;
 inline constexpr u8 PropsPerPacket = 3;
 inline constexpr u8 PropModelNameBytes = 96;
-inline constexpr u64 PropSendIntervalMs = 500;
+inline constexpr u64 PropSendIntervalMs = 250;
 inline constexpr u64 StateSendIntervalMs = SenderTickIntervalMs; // 34 ms, about 29.4 Hz
 inline constexpr u64 HeartbeatIntervalMs = 1000;
 inline constexpr u64 ResendEventMs = 120;
@@ -36,7 +40,7 @@ inline constexpr u64 WorldSendIntervalMs = 1000;
 inline constexpr unsigned EventAttempts = 6;
 enum class Message : u8 {
     Hello = 1, Welcome, Spawn, State, Event, Heartbeat, World, Door, Npc, Prop,
-    Chat, NpcHit, PlayerName
+    Chat, NpcHit, PlayerName, Roster
 };
 enum class Mode { Offline, Host, Guest };
 struct Character {
@@ -62,19 +66,25 @@ inline constexpr u16 LivePoseFlags = Aiming | GoldWeapon | Frozen | TestPartner;
 // Activity bits travel beside the pose so the replica can be driven by the same
 // task the peer is in instead of guessing from velocity.
 inline constexpr u16 Crouched = 1, Drawn = 2, Sprinting = 4, Mounted = 8,
-                     Airborne = 16, Jumping = 32;
+                     Airborne = 16, Jumping = 32, Fallen = 64, Reloading = 128,
+                     DoorKick = 256, HatIdle = 512;
 inline constexpr u16 LiveActivity = Crouched | Drawn | Sprinting | Mounted |
-                                    Airborne | Jumping;
+                                    Airborne | Jumping | Fallen | Reloading | DoorKick | HatIdle;
 inline constexpr i16 NoMount = -1;
-inline constexpr u8 NpcDead = 1;
+inline constexpr u8 NpcDead = 1, NpcCrouched = 2, NpcDrawn = 4, NpcFallen = 8,
+                    NpcReloading = 16, NpcHuman = 32;
+inline constexpr u8 NpcFlags = NpcDead | NpcCrouched | NpcDrawn | NpcFallen | NpcReloading | NpcHuman;
 
 enum class EventKind : u8 {
-    ShotFired = 1, Died = 2, Reloaded = 3, Whistled = 4, Health = 5, Damage = 6
+    ShotFired = 1, Died = 2, Reloaded = 3, Whistled = 4, Health = 5, Damage = 6, Knockdown = 7
 };
 struct Event {
     u32 id{};
     EventKind kind{};
     i16 first{NoWeapon}, second{};
+    u32 tick{};
+    Entity source{}; // zero for the sender's player, otherwise a host NPC
+    Vec target{};
     bool operator==(const Event&) const = default;
 };
 
@@ -82,11 +92,18 @@ inline bool knownWeapon(i16 value) {
     return value >= NoWeapon && value <= 37 && !(value >= 26 && value <= 28);
 }
 inline bool validEvent(const Event& event) {
-    if (!event.id || event.kind < EventKind::ShotFired || event.kind > EventKind::Damage)
+    if (!event.id || event.kind < EventKind::ShotFired || event.kind > EventKind::Knockdown)
         return false;
+    if (event.kind == EventKind::ShotFired) {
+        for (auto v : event.target)
+            if (!std::isfinite(v) || std::abs(v) > 1048600.f) return false;
+        return event.first >= 0 && knownWeapon(event.first) && !event.second;
+    }
+    if (event.source || event.target != Vec{}) return false;
+    if (event.kind == EventKind::Knockdown) return !event.first && !event.second;
     if (event.kind == EventKind::Health || event.kind == EventKind::Damage)
         return event.first >= 0 && event.first <= 1000 && !event.second;
-    return event.kind != EventKind::ShotFired || knownWeapon(event.first);
+    return true;
 }
 
 struct Sample {
@@ -104,9 +121,7 @@ struct ReceivedSample {
     Sample sample{};
     u64 receivedAt{};
 };
-// Host world state. This is the script-layer stand-in for RAGE's host data
-// sync: both games then run the same deterministic population schedule, so
-// ambient peds, shop hours and patrols line up without streaming any actor.
+// Host clock and weather. NPCs have their own stream.
 struct WorldState {
     u32 timeOfDay{}; // the engine's own Time handle, applied verbatim
     u8 weather{};
@@ -122,8 +137,10 @@ struct NpcSnapshot {
     Entity id{};
     i16 model{-1}, variation{};
     u16 healthPermille{1000};
-    u8 flags{}; // bit 0: dead
+    u8 flags{};
     Pose pose{};
+    i16 weapon{NoWeapon};
+    u32 tick{};
 };
 struct ReceivedNpc {
     NpcSnapshot sample{};
@@ -151,8 +168,57 @@ struct NpcHit {
     u32 id{};
     Entity npcId{};
     u16 healthPermille{1000};
-    u8 flags{}; // bit 0: dead
+    u8 flags{}; // NpcDead or NpcFallen
 };
+// Shots are independent. A missing shot never stalls newer actions.
+struct ShotWindow {
+    u32 latest{};
+    u64 bits{};
+    bool contains(u32 id) const {
+        const auto age = latest - id;
+        return id && latest && age < 64 && (bits & (u64{1} << age));
+    }
+    bool insert(u32 id) {
+        if (!id || contains(id)) return false;
+        if (!latest || newer(id, latest)) {
+            const auto delta = id - latest;
+            bits = delta >= 64 ? 1 : (bits << delta) | 1;
+            latest = id;
+        } else {
+            const auto age = latest - id;
+            if (age >= 64) return false;
+            bits |= u64{1} << age;
+        }
+        return true;
+    }
+};
+
+struct Delivery {
+    ShotWindow shots;
+    u32 door{}, chat{}, hit{};
+};
+inline constexpr std::size_t AckBytes = 4 + 4 + 8 + 4 + 4 + 4;
+
+// Full host membership is independent of the delivery of individual chunks.
+// An empty roster explicitly clears a previously populated area.
+struct NpcRoster {
+    u32 tick{};
+    u8 count{};
+    std::array<Entity, MaxNearbyNpcs> ids{};
+
+    bool contains(Entity id) const {
+        if (count > ids.size()) return false;
+        return std::find(ids.begin(), ids.begin() + count, id) != ids.begin() + count;
+    }
+    bool valid() const {
+        if (count > ids.size()) return false;
+        for (u8 i = 0; i < count; ++i)
+            if (!ids[i] || std::find(ids.begin(), ids.begin() + i, ids[i]) != ids.begin() + i)
+                return false;
+        return true;
+    }
+};
+
 struct MessageData {
     Message kind{};
     u64 guest{}, host{};
@@ -171,6 +237,8 @@ struct MessageData {
     NpcHit npcHit{};
     std::array<char, PlayerNameBytes> playerName{};
     u32 stream{};
+    Delivery delivery{};
+    NpcRoster roster{};
 };
 
 inline bool knownModel(i16 value) { return value >= 0 && value < 2048; }
@@ -187,6 +255,8 @@ inline const char* characterLabel(i16 model, i16 variation) {
 
 inline constexpr std::size_t StampedSampleBytes =
     4 + 2 + 2 + 2 + 2 + PoseBytes + 2 + 4 + PoseBytes;
+
+static_assert(LiveHeaderBytes + 1 + SnapshotsPerPacket * StampedSampleBytes + AckBytes <= 512);
 
 template<std::size_t N>
 inline bool validCString(const std::array<char, N>& text, bool allowEmpty = false) {
@@ -235,12 +305,22 @@ inline std::optional<Datagram> encode(const MessageData& data) {
             for (auto byte : mountSnapshot->view().subspan(HeaderBytes + 1)) writer.put(byte, 1);
         }
         writer.put(data.ackEvent, 4);
+        writer.put(data.delivery.shots.latest, 4);
+        writer.put(data.delivery.shots.bits, 8);
+        writer.put(data.delivery.door, 4);
+        writer.put(data.delivery.chat, 4);
+        writer.put(data.delivery.hit, 4);
     } else if (data.kind == Message::Event) {
-        if (!validEvent(data.event)) return {};
+        if (!data.guest || !data.host || data.serial || !validEvent(data.event)) return {};
         writer.put(data.event.id, 4);
         writer.put(static_cast<u8>(data.event.kind), 1);
         writer.put(static_cast<u16>(data.event.first), 2);
         writer.put(static_cast<u16>(data.event.second), 2);
+        writer.put(data.event.tick, 4);
+        if (data.event.kind == EventKind::ShotFired) {
+            writer.put(data.event.source, 4);
+            for (float v : data.event.target) writer.put(std::bit_cast<u32>(v), 4);
+        }
     } else if (data.kind == Message::Heartbeat) {
         if (!data.guest || !data.host || data.serial) return {};
     } else if (data.kind == Message::World) {
@@ -256,6 +336,11 @@ inline std::optional<Datagram> encode(const MessageData& data) {
         }
         writer.put((data.door.locked ? 1u : 0u) | (data.door.open ? 2u : 0u), 1);
         writer.put(data.door.id, 4);
+    } else if (data.kind == Message::Roster) {
+        if (!data.guest || !data.host || !data.serial || !data.roster.valid()) return {};
+        writer.put(data.roster.tick, 4);
+        writer.put(data.roster.count, 1);
+        for (u8 i = 0; i < data.roster.count; ++i) writer.put(data.roster.ids[i], 4);
     } else if (data.kind == Message::Npc) {
         if (!data.guest || !data.host || !data.serial || !data.npcCount ||
             data.npcCount > NpcsPerPacket) return {};
@@ -264,7 +349,7 @@ inline std::optional<Datagram> encode(const MessageData& data) {
             const auto& npc = data.npcs[i];
             if (!npc.id || npc.pose.id != npc.id || !knownModel(npc.model) ||
                 !knownVariation(npc.variation) || npc.healthPermille > 1000 ||
-                (npc.flags & ~1u) || npc.pose.parent || npc.pose.attachmentRevision ||
+                (npc.flags & ~NpcFlags) || !knownWeapon(npc.weapon) || npc.pose.parent || npc.pose.attachmentRevision ||
                 npc.pose.flags) return {};
             for (u8 previous = 0; previous < i; ++previous)
                 if (data.npcs[previous].id == npc.id) return {};
@@ -275,6 +360,8 @@ inline std::optional<Datagram> encode(const MessageData& data) {
             writer.put(static_cast<u16>(npc.variation), 2);
             writer.put(npc.healthPermille, 2);
             writer.put(npc.flags, 1);
+            writer.put(static_cast<u16>(npc.weapon), 2);
+            writer.put(npc.tick, 4);
             for (auto byte : snapshot->view().subspan(HeaderBytes + 1)) writer.put(byte, 1);
         }
     } else if (data.kind == Message::Prop) {
@@ -310,7 +397,7 @@ inline std::optional<Datagram> encode(const MessageData& data) {
     } else if (data.kind == Message::NpcHit) {
         if (!data.guest || !data.host || data.serial || !data.npcHit.id ||
             !data.npcHit.npcId || data.npcHit.healthPermille > 1000 ||
-            (data.npcHit.flags & ~1u)) return {};
+            (data.npcHit.flags & ~(NpcDead | NpcFallen))) return {};
         writer.put(data.npcHit.id, 4);
         writer.put(data.npcHit.npcId, 4);
         writer.put(data.npcHit.healthPermille, 2);
@@ -347,7 +434,7 @@ inline std::optional<MessageData> decode(std::span<const u8> bytes) {
             if (reader.bytes.empty()) return {};
             const auto count = reader.scalar<u8>();
             if (!count || count > SnapshotsPerPacket ||
-                reader.bytes.size() != std::size_t(count) * StampedSampleBytes + 4) return {};
+                reader.bytes.size() != std::size_t(count) * StampedSampleBytes + AckBytes) return {};
             for (u8 i = 0; i < count; ++i) {
                 Sample sample{};
                 sample.tick = reader.scalar<u32>();
@@ -381,6 +468,11 @@ inline std::optional<MessageData> decode(std::span<const u8> bytes) {
                 data.samples[i] = sample;
             }
             data.ackEvent = reader.scalar<u32>();
+            data.delivery.shots.latest = reader.scalar<u32>();
+            data.delivery.shots.bits = reader.get(8);
+            data.delivery.door = reader.scalar<u32>();
+            data.delivery.chat = reader.scalar<u32>();
+            data.delivery.hit = reader.scalar<u32>();
             data.count = count;
             break;
         }
@@ -404,10 +496,20 @@ inline std::optional<MessageData> decode(std::span<const u8> bytes) {
             if ((flags & ~3u) || !data.door.id) return {};
             break;
         }
+        case Message::Roster: {
+            if (!data.host || !data.serial || reader.bytes.size() < 5) return {};
+            data.roster.tick = reader.scalar<u32>();
+            data.roster.count = reader.scalar<u8>();
+            if (data.roster.count > MaxNearbyNpcs ||
+                reader.bytes.size() != std::size_t(data.roster.count) * 4) return {};
+            for (u8 i = 0; i < data.roster.count; ++i) data.roster.ids[i] = reader.scalar<u32>();
+            if (!data.roster.valid()) return {};
+            break;
+        }
         case Message::Npc: {
             if (!data.host || !data.serial || reader.bytes.empty()) return {};
             const auto count = reader.scalar<u8>();
-            constexpr std::size_t NpcBytes = 4 + 2 + 2 + 2 + 1 + PoseBytes;
+            constexpr std::size_t NpcBytes = 4 + 2 + 2 + 2 + 1 + 2 + 4 + PoseBytes;
             if (!count || count > NpcsPerPacket ||
                 reader.bytes.size() != std::size_t(count) * NpcBytes) return {};
             std::array<u8, 1 + PoseBytes> payload{};
@@ -419,8 +521,10 @@ inline std::optional<MessageData> decode(std::span<const u8> bytes) {
                 npc.variation = reader.scalar<i16>();
                 npc.healthPermille = reader.scalar<u16>();
                 npc.flags = reader.scalar<u8>();
+                npc.weapon = reader.scalar<i16>();
+                npc.tick = reader.scalar<u32>();
                 if (!npc.id || !knownModel(npc.model) || !knownVariation(npc.variation) ||
-                    npc.healthPermille > 1000 || (npc.flags & ~1u)) return {};
+                    npc.healthPermille > 1000 || (npc.flags & ~NpcFlags) || !knownWeapon(npc.weapon)) return {};
                 for (std::size_t b = 0; b < PoseBytes; ++b) payload[b + 1] = reader.bytes[b];
                 reader.bytes = reader.bytes.subspan(PoseBytes);
                 if (!decodeSnapshot(Reader{payload}, {&npc.pose, 1}) || npc.pose.id != npc.id ||
@@ -463,12 +567,18 @@ inline std::optional<MessageData> decode(std::span<const u8> bytes) {
             break;
         }
         case Message::Event: {
-            if (!data.host || reader.bytes.size() != 9) return {};
+            if (!data.host || data.serial || reader.bytes.size() < 13) return {};
             data.event.id = reader.scalar<u32>();
             data.event.kind = static_cast<EventKind>(reader.scalar<u8>());
             data.event.first = static_cast<i16>(reader.get(2));
             data.event.second = static_cast<i16>(reader.get(2));
-            if (!validEvent(data.event)) return {};
+            data.event.tick = reader.scalar<u32>();
+            if (data.event.kind == EventKind::ShotFired) {
+                if (reader.bytes.size() != 16) return {};
+                data.event.source = reader.scalar<u32>();
+                for (auto& v : data.event.target) v = reader.scalar<float>();
+            }
+            if (!reader.bytes.empty() || !validEvent(data.event)) return {};
             break;
         }
         case Message::Heartbeat:
@@ -491,7 +601,7 @@ inline std::optional<MessageData> decode(std::span<const u8> bytes) {
             data.npcHit.healthPermille = reader.scalar<u16>();
             data.npcHit.flags = reader.scalar<u8>();
             if (!data.npcHit.id || !data.npcHit.npcId ||
-                data.npcHit.healthPermille > 1000 || (data.npcHit.flags & ~1u)) return {};
+                data.npcHit.healthPermille > 1000 || (data.npcHit.flags & ~(NpcDead | NpcFallen))) return {};
             break;
         }
         case Message::PlayerName: {
@@ -527,7 +637,7 @@ public:
     std::vector<ReceivedSample> takeReceived();
     // Every snapshot from the most recent datagram, oldest first.
     std::span<const Sample> batch() const;
-    // Playout clock: render a configurable delay behind the sender tick.
+    // Adaptive playout with at most 1.25 ticks of prediction.
     u32 playoutTick(u64 now) const;
     float playoutFraction(u64 now) const;
     u32 latestTick() const;
@@ -537,13 +647,14 @@ public:
     unsigned jitterMs() const;
     unsigned clockDriftTicks() const;
     // Reliable one-shot events. Queue on the sender, drain on the receiver.
-    bool queueEvent(EventKind kind, i16 first = 0, i16 second = 0);
+    bool queueEvent(EventKind kind, i16 first = 0, i16 second = 0, Entity source = 0, Vec target = {});
     std::vector<Event> takeEvents();
     unsigned pendingEvents() const;
     bool queueDoor(const DoorDelta& door);
     std::vector<DoorDelta> takeDoors();
     void submitNpcs(std::span<const NpcSnapshot> samples);
     std::vector<ReceivedNpc> takeNpcs();
+    std::optional<NpcRoster> takeRoster();
     void submitProps(std::span<const PropSnapshot> samples);
     std::vector<ReceivedProp> takeProps();
     // Host world state. Publish is throttled to one message a second by the
@@ -555,7 +666,7 @@ public:
     std::string remoteName() const;
     bool sendChat(std::string_view text);
     std::vector<ChatMessage> takeChats();
-    bool queueNpcHit(Entity npcId, u16 healthPermille, bool dead);
+    bool queueNpcHit(Entity npcId, u16 healthPermille, bool dead, bool fallen = false);
     std::vector<NpcHit> takeNpcHits();
 private:
     struct State;

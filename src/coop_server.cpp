@@ -213,6 +213,7 @@ private:
         state.host = target.challenge;
         state.serial = ++target.outbound;
         state.ackEvent = data.ackEvent;
+        state.delivery = data.delivery;
         state.count = data.count;
         for (u8 i = 0; i < data.count; ++i) {
             state.samples[i] = data.samples[i];
@@ -322,7 +323,10 @@ private:
             relayState(*peer, data);
             return;
         }
+        if (data.kind == Message::Event && data.event.source && peer != peers_.data()) return;
+        if (data.kind == Message::NpcHit && peer == peers_.data()) return;
         switch (data.kind) {
+            case Message::Roster:
             case Message::Npc:
             case Message::Prop:
                 if (peer != peers_.data()) return;
@@ -456,24 +460,30 @@ int test(bool solo) {
         npc.id = 0x1240;
         npc.model = static_cast<i16>(Characters[0].model);
         npc.healthPermille = 800;
+        npc.weapon = 8;
+        npc.flags = NpcHuman | NpcCrouched | NpcDrawn;
         npc.pose.id = npc.id;
         npc.pose.rotation = packRotation({0.f, 0.f, 0.f, 1.f}).value();
         if (!quantizePosition({-17.f, 1.f, 8.f}, npc.pose.cell, npc.pose.positionCm)) return 10;
         first.submitNpcs(std::span<const NpcSnapshot>(&npc, 1));
-        bool npcRelayed{};
-        for (u64 now = 3600; now < 4200 && !npcRelayed; now += 33) {
+        bool npcRelayed{}, rosterRelayed{};
+        for (u64 now = 3600; now < 4200 && (!npcRelayed || !rosterRelayed); now += 33) {
             first.poll(now, left);
             second.poll(now, right);
             server.tick(now);
+            if (const auto roster = second.takeRoster())
+                rosterRelayed = roster->count == 1 && roster->contains(npc.id);
             for (const auto& receivedNpc : second.takeNpcs())
                 if (receivedNpc.sample.id == npc.id &&
                     receivedNpc.sample.model == npc.model &&
                     receivedNpc.sample.healthPermille == npc.healthPermille &&
+                    receivedNpc.sample.flags == npc.flags && receivedNpc.sample.tick &&
+                    receivedNpc.sample.weapon == npc.weapon &&
                     receivedNpc.sample.pose.positionCm == npc.pose.positionCm)
                     npcRelayed = true;
             Sleep(1);
         }
-        if (!npcRelayed) return 11;
+        if (!npcRelayed || !rosterRelayed) return 11;
         auto unauthorizedNpc = npc;
         unauthorizedNpc.id = unauthorizedNpc.pose.id = 0x1241;
         second.submitNpcs(std::span<const NpcSnapshot>(&unauthorizedNpc, 1));
@@ -504,10 +514,14 @@ int test(bool solo) {
         }
         if (!propRelayed) return 13;
 
-        // A one-way event must be acknowledged by the recipient, well before
-        // retry expiry. Echoing the sender's ack would leave this pending.
+        // Interleave independent shot IDs, actor hits and reliable state.
+        const Vec point{-11.f, 2.f, 30.f};
+        if (!first.queueEvent(EventKind::ShotFired, 8, 0, npc.id, point) ||
+            !first.queueEvent(EventKind::ShotFired, 8, 0, 0, point) ||
+            second.queueEvent(EventKind::ShotFired, 8, 0, npc.id, point) ||
+            !second.queueEvent(EventKind::Knockdown)) return 16;
         if (!second.queueEvent(EventKind::Health, 860, 0) ||
-            !second.sendChat("on my way") || !second.queueNpcHit(23, 725, false)) return 14;
+            !second.sendChat("on my way") || !second.queueNpcHit(23, 725, false, true)) return 14;
         for (u64 now = 4900; now < 5250; now += 20) {
             first.poll(now, left);
             second.poll(now, right);
@@ -517,9 +531,14 @@ int test(bool solo) {
         auto events = first.takeEvents();
         auto chats = first.takeChats();
         auto hits = first.takeNpcHits();
-        if (second.pendingEvents() || events.size() != 1 || events.front().first != 860 ||
+        const auto shots = second.takeEvents();
+        if (first.pendingEvents() || shots.size() != 2 || shots[0].target != point ||
+            shots[1].target != point || shots[0].source + shots[1].source != npc.id ||
+            shots[0].id == shots[1].id) return 17;
+        if (second.pendingEvents() || events.size() != 2 || events.back().first != 860 ||
+            events.front().kind != EventKind::Knockdown ||
             chats.size() != 1 || std::string_view(chats.front().text.data()) != "on my way" ||
-            hits.size() != 1 || hits.front().npcId != 23) return 15;
+            hits.size() != 1 || hits.front().npcId != 23 || hits.front().flags != NpcFallen) return 15;
     }
     return 0;
 }

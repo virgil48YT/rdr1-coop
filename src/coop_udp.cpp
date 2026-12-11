@@ -83,10 +83,14 @@ struct UdpSession::State {
     RetryQueue<Event> outbox;
     OrderedInbox<Event> eventOrder;
     std::vector<Event> inbox;
-    u32 nextEventId{};
+    u32 nextEventId{}, nextShotId{};
+    ShotWindow shots;
+    RetryQueue<Event> shotOutbox;
     std::vector<NpcSnapshot> pendingNpcs;
     std::vector<ReceivedNpc> npcInbox;
-    u32 npcSerial{};
+    u32 npcSerial{}, rosterSerial{}, rosterTick{};
+    std::optional<NpcRoster> roster;
+    bool rosterPending{};
     SnapshotWindow npcWindow;
     std::vector<PropSnapshot> pendingProps;
     std::vector<ReceivedProp> propInbox;
@@ -130,7 +134,9 @@ struct UdpSession::State {
         nextNameAt = 0;
         pendingNpcs.clear();
         npcInbox.clear();
-        npcSerial = 0;
+        npcSerial = rosterSerial = rosterTick = 0;
+        roster.reset();
+        rosterPending = false;
         npcWindow = {};
         pendingProps.clear();
         propInbox.clear();
@@ -141,7 +147,9 @@ struct UdpSession::State {
         outbox.items.clear();
         eventOrder = {};
         inbox.clear();
-        nextEventId = 0;
+        nextEventId = nextShotId = 0;
+        shotOutbox.items.clear();
+        shots = {};
         doorOutbox.items.clear();
         doorOrder = {};
         doorInbox.clear();
@@ -224,6 +232,13 @@ struct UdpSession::State {
             lastPacket = now;
             return;
         }
+        if (data.kind == Message::Roster) {
+            if (worldAuthority || (rosterSerial && !newer(data.serial, rosterSerial))) return;
+            rosterSerial = data.serial;
+            roster = data.roster;
+            lastPacket = now;
+            return;
+        }
         if (data.kind == Message::Npc) {
             if (worldAuthority) return;
             for (u8 i = 0; i < data.npcCount; ++i) {
@@ -262,19 +277,32 @@ struct UdpSession::State {
                     latest = sample.tick;
                 }
             }
+            if (!seen) nameDirty = true;
             remote = data.samples[data.count - 1];
             seen = true;
             receiveTime = lastPacket = now;
             connected = true;
-            if (data.ackEvent && !newer(data.ackEvent, nextEventId))
-                std::erase_if(outbox.items, [&](const auto& p) {
-                    return acked(p.value.id, data.ackEvent);
-                });
+            const auto retire = [](auto& queue, u32 ack, u32 sent) {
+                if (!ack || newer(ack, sent)) return;
+                std::erase_if(queue.items, [ack](const auto& p) { return acked(p.value.id, ack); });
+            };
+            retire(outbox, data.ackEvent, nextEventId);
+            retire(doorOutbox, data.delivery.door, nextDoorId);
+            retire(chatOutbox, data.delivery.chat, nextChatId);
+            retire(npcHitOutbox, data.delivery.hit, nextNpcHitId);
+            std::erase_if(shotOutbox.items, [&](const auto& p) {
+                return data.delivery.shots.contains(p.value.id);
+            });
             clock.observe(latest, now);
             return;
         }
         if (data.kind == Message::Event) {
-            eventOrder.receive(data.event, now, inbox);
+            if (data.event.kind == EventKind::ShotFired) {
+                if (data.event.source && worldAuthority) return;
+                if (shots.insert(data.event.id)) inbox.push_back(data.event);
+            } else {
+                eventOrder.receive(data.event, now, inbox);
+            }
             lastPacket = now;
             return;
         }
@@ -422,6 +450,7 @@ void UdpSession::poll(u64 now, const std::optional<Sample>& local) {
                 state.host = s.host;
                 state.serial = ++s.serial;
                 state.ackEvent = s.eventOrder.ack();
+                state.delivery = {s.shots, s.doorOrder.ack(), s.chatOrder.ack(), s.npcHitOrder.ack()};
                 state.count = s.outgoingCount;
                 for (u8 i = 0; i < s.outgoingCount; ++i)
                     state.samples[i] = s.outgoing[SnapshotsPerPacket - s.outgoingCount + i];
@@ -446,7 +475,15 @@ void UdpSession::poll(u64 now, const std::optional<Sample>& local) {
             world.world = *s.pendingWorld;
             s.send(s.peer, world);
         }
-        if (!s.pendingNpcs.empty() && now >= s.nextNpcAt) {
+        if (s.rosterPending && now >= s.nextNpcAt) {
+            s.rosterPending = false;
+            MessageData roster{Message::Roster, s.guest, s.host};
+            roster.serial = s.rosterSerial = nextId(s.rosterSerial);
+            roster.roster.tick = s.rosterTick;
+            roster.roster.count = static_cast<u8>(s.pendingNpcs.size());
+            for (u8 i = 0; i < roster.roster.count; ++i)
+                roster.roster.ids[i] = s.pendingNpcs[i].id;
+            s.send(s.peer, roster);
             s.nextNpcAt = now + NpcSendIntervalMs;
             for (std::size_t offset = 0; offset < s.pendingNpcs.size();
                  offset += NpcsPerPacket) {
@@ -481,11 +518,13 @@ void UdpSession::poll(u64 now, const std::optional<Sample>& local) {
             s.pendingProps.clear();
         }
         s.eventOrder.flush(now, s.inbox);
-        s.outbox.pump(now, [&](const Event& value) {
+        const auto sendEvent = [&](const Event& value) {
             MessageData msg{Message::Event, s.guest, s.host};
             msg.event = value;
             s.send(s.peer, msg);
-        });
+        };
+        s.outbox.pump(now, sendEvent);
+        s.shotOutbox.pump(now, sendEvent);
         s.doorOrder.flush(now, s.doorInbox);
         s.doorOutbox.pump(now, [&](const DoorDelta& value) {
             MessageData msg{Message::Door, s.guest, s.host};
@@ -517,13 +556,17 @@ void UdpSession::poll(u64 now, const std::optional<Sample>& local) {
     }
 }
 
-bool UdpSession::queueEvent(EventKind kind, i16 first, i16 second) {
+bool UdpSession::queueEvent(EventKind kind, i16 first, i16 second, Entity source, Vec target) {
     auto& s = *state_;
     if (s.mode == Mode::Offline || !s.host) return false;
-    Event event{nextId(s.nextEventId), kind, first, second};
+    const bool shot = kind == EventKind::ShotFired;
+    auto& sequence = shot ? s.nextShotId : s.nextEventId;
+    auto& queue = shot ? s.shotOutbox : s.outbox;
+    Event event{nextId(sequence), kind, first, second, s.outTick, source, target};
+    if (source && !s.worldAuthority) return false;
     if (!validEvent(event)) return false;
-    s.nextEventId = event.id;
-    s.outbox.items.push_back({event, 0, EventAttempts});
+    sequence = event.id;
+    queue.items.push_back({event, 0, EventAttempts});
     return true;
 }
 
@@ -534,7 +577,7 @@ std::vector<Event> UdpSession::takeEvents() {
     return events;
 }
 
-unsigned UdpSession::pendingEvents() const { return static_cast<unsigned>(state_->outbox.items.size()); }
+unsigned UdpSession::pendingEvents() const { return static_cast<unsigned>(state_->outbox.items.size() + state_->shotOutbox.items.size()); }
 
 bool UdpSession::queueDoor(const DoorDelta& source) {
     auto& s = *state_;
@@ -555,8 +598,17 @@ std::vector<DoorDelta> UdpSession::takeDoors() {
 void UdpSession::submitNpcs(std::span<const NpcSnapshot> samples) {
     auto& s = *state_;
     if (!s.worldAuthority || !s.connected) return;
-    const auto count = std::min<std::size_t>(samples.size(), 24);
+    const auto count = std::min(samples.size(), MaxNearbyNpcs);
     s.pendingNpcs.assign(samples.begin(), samples.begin() + count);
+    for (auto& sample : s.pendingNpcs) sample.tick = s.outTick;
+    s.rosterTick = s.outTick;
+    s.rosterPending = true;
+}
+
+std::optional<NpcRoster> UdpSession::takeRoster() {
+    auto result = state_->roster;
+    state_->roster.reset();
+    return result;
 }
 
 std::vector<ReceivedNpc> UdpSession::takeNpcs() {
@@ -631,10 +683,10 @@ std::vector<ChatMessage> UdpSession::takeChats() {
     return chats;
 }
 
-bool UdpSession::queueNpcHit(Entity npcId, u16 healthPermille, bool dead) {
+bool UdpSession::queueNpcHit(Entity npcId, u16 healthPermille, bool dead, bool fallen) {
     auto& s = *state_;
     if (s.mode == Mode::Offline || !s.host || !npcId || healthPermille > 1000) return false;
-    NpcHit hit{s.nextNpcHitId = nextId(s.nextNpcHitId), npcId, healthPermille, static_cast<u8>(dead ? 1 : 0)};
+    NpcHit hit{s.nextNpcHitId = nextId(s.nextNpcHitId), npcId, healthPermille, static_cast<u8>((dead ? NpcDead : 0) | (fallen ? NpcFallen : 0))};
     s.npcHitOutbox.items.push_back({hit, 0, DoorAttempts});
     return true;
 }

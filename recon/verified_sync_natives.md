@@ -325,3 +325,30 @@ NativeDB entry nor those call sites identify an index as bounty/wanted state;
 the setter has no confirming PC call site. These generic statistics are not
 evidence for a bounty accessor or a safely typed setter, so bounty sync remains
 blocked pending a named field/signature or another verified state path.
+
+
+## Protocol v9 action and visibility evidence
+
+The hashes below were checked against the bundled SDK, the NativeDB data
+referenced above and immediate hash loads in the local PC executable. These
+checks establish call-site evidence, not in-game behavior. The listed files
+are in the [PC scripts](https://github.com/Red-Mods/RDR2-Decompiled-Scripts/tree/ef4da4f45c6594da0d325237baa569e9d1b22f23/pc_scripts).
+
+| Call | Hash | Evidence |
+|---|---|---|
+| GET_DRAW_ACTOR | `0x085A9CA6` | `grave01.c` checks the draw flag |
+| GET_LAST_ON_SCREEN_TIME_FOR_ACTOR, GET_CURRENT_GAME_TIME | `0x2B8C3258`, `0x5842B9D1` | `event_law_repsonse_ai.c` subtracts the actor timestamp from game time |
+| GET_OBJECT_NAMED_BONE_POSITION, CAMERA_PROBE | `0x30516389`, `0x720F2CA7` | `hitchingpostscript.c` reads the head from an actor and checks an obstruction with flag 6 |
+| IS_ACTOR_SHOOTING, IS_ACTOR_RELOADING | `0x4B441DC4`, `0x39C518DB` | `ranch01.c` queries both on the player |
+| ACTOR_GET_WEAPON_AMMO, GET_RETICLE_TARGET_POINT | `0x43DEDFAE`, `0x8AE7281E` | `agaveviejo_z.c` reads ammo and `fort01.c` fills a vector from the reticle |
+| GET_ACTOR_AXIS | `0x294A5549` | `anthro01.c` reads axis 2. This estimates NPC facing only. |
+| TASK_SHOOT_AT_COORD | `0x601C22E3` | `event_law_repsonse_stickup.c` uses actor, vector and float duration. A short duration is a playback heuristic. |
+| IS_ACTOR_HUMAN | `0x882C84DC` | `beat_crime_holdup.c` checks an actor |
+| SET_ACTION_NODE_FOR_ACTOR, IS_ACTION_NODE_PLAYING | `0x5A795F3A`, `0x7B19DEC6` | `event_bountyhunter.c` uses StaggerFall on the player. `home02_son01.c` selects a hat idle. `armwrestling.c` checks named nodes. |
+| DESTROY_AMBIENT_ACTORS_IF_POSSIBLE | `0xB09D5B43` | `event_player_in_jail.c` calls it with no arguments |
+| UI_ISACTIVE | `0xB1FDB70D` | `blackwater_mp_gy.c` queries nPauseMenu |
+
+No ragdoll activation native or full skeleton writer was verified. The
+stagger action lets the local engine choose the reaction. The SDK's
+FIRE_PROJECTILE declaration disagrees with PC script usage for the second
+argument, so v9 uses a shooting task instead.

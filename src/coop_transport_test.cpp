@@ -1,6 +1,7 @@
 #include "coop_transport.hpp"
 #include "coop_replication.hpp"
 #include <iostream>
+#include <map>
 #include <stdexcept>
 
 using namespace coop;
@@ -48,6 +49,8 @@ void playback() {
         if (tick >= 2)
             check(std::abs(clock.position(now + 17) - (tick - 1.0)) < 1e-6, "steady playback");
     }
+    check(clock.position(99 * 34 + 62) > 99 && clock.position(99 * 34 + 62) < 100,
+          "one missing packet keeps moving");
     check(clock.delayMs() == 51 && !clock.jitterMs(), "baseline buffer");
     double previous = clock.position(99 * 34);
     for (u32 tick = 100; tick < 200; ++tick) {
@@ -58,7 +61,7 @@ void playback() {
         previous = clock.position(now);
     }
     check(clock.delayMs() > 51 && clock.delayMs() <= 170, "jitter adaptation");
-    check(clock.position(50000) == 199, "stall holds newest frame");
+    check(clock.position(50000) == 200.25, "bounded coasting on stall");
     clock.observe(1500, 51000);
     check(clock.position(51000) >= 1495, "resume after pause");
     PlaybackClock wrap;
@@ -124,7 +127,165 @@ void replication() {
     check(steer(0, 1, 0, 8, true, true, false).speed > 8, "mount catch up");
 }
 
-int main() try {
+void roster() {
+    MessageData roster{Message::Roster, 1, 2, 1};
+    auto empty = encode(roster);
+    check(empty && decode(empty->view())->roster.count == 0, "empty roster");
+    roster.roster.count = MaxNearbyNpcs;
+    for (u32 i = 0; i < MaxNearbyNpcs; ++i) roster.roster.ids[i] = i + 1;
+    auto full = encode(roster);
+    check(full && full->size < 512 && decode(full->view())->roster.contains(MaxNearbyNpcs),
+          "full roster");
+    roster.roster.ids[1] = 1;
+    check(!encode(roster), "duplicate roster");
+    full->bytes[LiveHeaderBytes + 5 + 4] = 1;
+    check(!decode(full->view()), "duplicate roster on wire");
+    Membership owner;
+    owner.observe(50);
+    owner.scan(49, false);
+    check(!owner.expired(), "stale membership");
+    owner.scan(51, false);
+    check(!owner.expired(), "single omission tolerated");
+    owner.scan(52, true);
+    owner.scan(53, false);
+    check(!owner.expired(), "reappearance resets omissions");
+    owner.scan(54, false);
+    check(owner.expired(), "despawn after two omissions");
+}
+
+void reactions() {
+    FallMirror initiator, receiver;
+    check(initiator.report(true, false, 0), "observed remote fall");
+    check(!initiator.report(true, false, 1) && !initiator.apply(true, false, 150), "no fall echo");
+    check(receiver.apply(true, false, 150), "replay incoming fall");
+    check(!receiver.report(true, true, 250) && !receiver.report(true, false, 400), "no feedback");
+    receiver.apply(false, false, 1800);
+    receiver.report(false, false, 1800);
+    check(receiver.report(true, false, 2200), "next independent fall");
+    check(!visibleRecently(20, 19.8f) && !visibleRecently(1, NAN) &&
+          !visibleRecently(0, 0) && visibleRecently(10, 9.97f), "screen freshness");
+    ShotDetector detector;
+    check(detector.observe(true, 8, 6, 100) && !detector.observe(true, 8, 6, 200) &&
+          detector.observe(true, 8, 5, 250), "shot edge and ammo change");
+    Pose a{}, b{};
+    a.id = b.id = 1;
+    a.positionCm[0] = 3190;
+    b.cell[0] = 1;
+    b.positionCm[0] = 10;
+    auto reconciled = reconcileMotion(b, a, 1);
+    check(reconciled.velocityCms[0] > 400 && reconciled.velocityCms[0] < 500,
+          "velocity recovery across cell boundary");
+    check(reconcileMotion(b, a, 5).velocityCms[0] == 0, "ignore stale chord");
+}
+
+void shotLoss() {
+    ShotWindow window;
+    for (u32 base = 1; base < 10000; base += 32) {
+        for (u32 i = 32; i > 0; --i) {
+            if (i % 3 == 0) continue;
+            check(window.insert(base + i), "reordered shot");
+        }
+        for (u32 i = 1; i <= 32; ++i) {
+            check(window.insert(base + i) == (i % 3 == 0), "selective retry");
+            check(window.contains(base + i) && !window.insert(base + i), "duplicate shot");
+        }
+    }
+    check(!window.insert(1), "stale shot");
+    ShotWindow wrapped;
+    check(wrapped.insert(UINT32_MAX) && wrapped.insert(1) &&
+          wrapped.contains(UINT32_MAX) && !wrapped.insert(0), "shot rollover");
+
+    MessageData data{Message::Event, 1, 2};
+    data.event = {1, EventKind::ShotFired, 8, 0, 100, 8, {12.f, 1.f, -5.f}};
+    auto packet = encode(data);
+    check(packet && decode(packet->view()) && decode(packet->view())->event == data.event, "shot roundtrip");
+    for (std::size_t n = 0; n < packet->size; ++n)
+        check(!decode(packet->view().first(n)), "truncated shot");
+    data.event.target[0] = NAN;
+    check(!encode(data), "invalid shot position");
+    data = {Message::Npc, 1, 2, 1};
+    data.npcCount = NpcsPerPacket;
+    for (u32 i = 0; i < data.npcCount; ++i) {
+        auto& npc = data.npcs[i];
+        npc.id = npc.pose.id = i + 1;
+        npc.pose.rotation = packRotation({0.f, 0.f, 0.f, 1.f}).value();
+        npc.flags = NpcHuman | NpcFallen;
+        npc.model = 101;
+        npc.tick = 123;
+        npc.weapon = 8;
+    }
+    packet = encode(data);
+    check(packet && packet->size <= 512 && decode(packet->view()) &&
+          decode(packet->view())->npcs.back().tick == 123, "max NPC batch");
+    data.npcs.back().weapon = 300;
+    check(!encode(data), "invalid NPC weapon");
+}
+
+// Deterministic two-way transport simulation with a 260 ms nominal RTT.
+// Deliver later IDs early, lose a first attempt, duplicate packets and lose
+// acknowledgements. Both paths use the production codec and retry window.
+void impairedLink() {
+    struct Transit { bool ack; Datagram packet; };
+    std::multimap<u64, Transit> wire;
+    RetryQueue<Event> sender;
+    ShotWindow received;
+    constexpr u32 count = 600;
+    std::array<unsigned, count + 1> plays{};
+    unsigned attempts{}, dropped{}, duplicates{};
+    u32 id{};
+    MessageData state{Message::State, 1, 2};
+    state.count = 1;
+    auto& pose = state.samples[0].pose;
+    pose.id = 1;
+    pose.rotation = packRotation({0.f, 0.f, 0.f, 1.f}).value();
+    for (u64 now = 0; now <= 32000; now += 5) {
+        if (now % 50 == 0 && id < count) {
+            ++id;
+            sender.items.push_back({{id, EventKind::ShotFired, 8, 0, u32(now / 34),
+                id % 2 ? 0u : 41u, {1.f, 2.f, 3.f}}, 0, EventAttempts});
+        }
+        sender.pump(now, [&](const Event& e) {
+            ++attempts;
+            if (e.id % 5 == 0 && now == (e.id - 1) * 50) { ++dropped; return; }
+            MessageData msg{Message::Event, 1, 2};
+            msg.event = e;
+            auto packet = encode(msg);
+            check(bool(packet), "stress encode");
+            wire.emplace(now + 95 + (e.id * 37) % 70, Transit{false, *packet});
+            if (e.id % 4 == 0) wire.emplace(now + 210, Transit{false, *packet});
+        });
+        if (now % 35 == 0 && now % 140 != 0) {
+            state.samples[0].tick = static_cast<u32>(now / 35);
+            state.delivery.shots = received;
+            wire.emplace(now + 130, Transit{true, encode(state).value()});
+        }
+        while (!wire.empty() && wire.begin()->first <= now) {
+            auto entry = wire.extract(wire.begin());
+            auto msg = decode(entry.mapped().packet.view());
+            check(bool(msg), "stress decode");
+            if (entry.mapped().ack) {
+                std::erase_if(sender.items, [&](const auto& p) {
+                    return msg->delivery.shots.contains(p.value.id);
+                });
+            } else if (received.insert(msg->event.id)) {
+                ++plays.at(msg->event.id);
+            } else ++duplicates;
+        }
+    }
+    for (u32 i = 1; i <= count; ++i) check(plays[i] == 1, "missed or duplicated event");
+    check(dropped == 120 && duplicates && sender.items.empty(), "loss recovery");
+    std::cout << count << " unique shots, " << attempts << " attempts, " << dropped
+              << " initial drops, " << duplicates << " duplicates filtered\n";
+}
+
+int main(int argc, char** argv) try {
+    if (argc == 2 && std::string_view(argv[1]) == "--impaired-link") {
+        impairedLink();
+        return 0;
+    }
+    roster();
+    reactions();
+    shotLoss();
     motionCurve();
     replication();
     delivery();

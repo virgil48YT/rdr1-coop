@@ -243,9 +243,9 @@ int main() {
             return 3;
         }
     }
-    // The playout clock must land inside the data we actually have.
+    // At most one whole tick of prediction during late delivery.
     const auto tick = host.playoutTick(t + 33);
-    if (!tick || tick > host.latestTick() || host.playoutFraction(t + 33) >= 1.f) {
+    if (!tick || newer(tick, host.latestTick() + 1) || host.playoutFraction(t + 33) >= 1.f) {
         std::cerr << "Playout clock out of range: tick " << tick << " latest " << host.latestTick() << '\n';
         return 10;
     }
@@ -336,7 +336,7 @@ int main() {
 
     // Reject malformed tags before they can select a native actor enum.
     auto invalid = encode({Message::Hello, 1, 0, 0, 0, {}, 0, {}}).value();
-    invalid.bytes[4] = 9; // wrong protocol version
+    invalid.bytes[4] = Version - 1; // wrong protocol version
     if (decode(invalid.view()) || decode(invalid.view().first(12))) return 4;
     MessageData wild{};
     wild.kind = Message::State;

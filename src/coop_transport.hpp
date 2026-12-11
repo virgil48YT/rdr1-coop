@@ -49,7 +49,7 @@ public:
             const double elapsed = double(now - at_) / SenderTickIntervalMs;
             // Relative transit time needs no synchronization between PCs.
             jitter_ += (std::abs(elapsed - advance) - jitter_) / 16.0;
-            cursor_ = std::min(latest_, cursor_ + elapsed * rate_);
+            cursor_ = std::min(latest_ + CoastTicks, cursor_ + elapsed * rate_);
             latest_ += advance;
             const double error = latest_ - delay() - cursor_;
             if (error > 12.0) cursor_ = latest_ - delay();
@@ -63,7 +63,9 @@ public:
 
     double position(u64 now) const {
         const double elapsed = now > at_ ? double(now - at_) / SenderTickIntervalMs : 0.0;
-        return std::clamp(cursor_ + elapsed * rate_, 0.0, latest_);
+        // Coast briefly across a missing snapshot. Holding the last position
+        // immediately makes the replica stop every time a frame arrives late.
+        return started_ ? std::clamp(cursor_ + elapsed * rate_, 0.0, latest_ + CoastTicks) : 0.0;
     }
     unsigned delayMs() const { return static_cast<unsigned>(std::round(delay() * SenderTickIntervalMs)); }
     unsigned jitterMs() const { return static_cast<unsigned>(std::min(jitter_ * SenderTickIntervalMs, 9999.0)); }
@@ -72,6 +74,7 @@ public:
     }
 private:
     static constexpr double BaseDelay = 1.5;
+    static constexpr double CoastTicks = 1.25;
     double delay() const { return std::min(BaseDelay + 1.5 * jitter_, 5.0); }
     bool started_{};
     u32 wire_{};

@@ -5,7 +5,7 @@ Two-player co-op for **Red Dead Redemption 1 PC, build `1.0.42.49788435`**, buil
 Play Story Mode with a friend on a LAN or private VPN. Each PC runs its own
 save and renders the other player. Mission progress stays local.
 
-**Protocol v8 requires matching builds of both plugins and the relay.** Upgrade all
+**Protocol v9 requires matching builds of both plugins and the relay.** Upgrade all
 three together. Older builds will time out. Back up your saves before testing.
 
 ## Quick start
@@ -17,79 +17,60 @@ three together. Older builds will time out. Back up your saves before testing.
 4. Use **F9** to edit your name and **/** for chat. To test alone, start
    `RDRCoopServer.exe --solo 127.0.0.1` instead and join `127.0.0.1`.
 
-## Multiplayer controls and sync
+## What v9 synchronizes
 
-During a co-op session, **Esc** opens the co-op panel while the world keeps running.
-Closing the panel restores player control. Disconnect before using the Story Mode
-pause menu. Time continues while editing a message.
+**F9** opens and closes the panel. **Esc** dismisses the panel, chat or editor.
+During co-op, pressing Esc with nothing open leaves you in gameplay. Disconnect
+and close the panel to use the normal Story Mode pause menu. The mod does not
+toggle the game's player-control flag.
 
-Use this build on both PCs and restart the relay to pick up the timing changes.
-The host filters both players and the remote mount out of NPC scans so the
-guest does not see their own character mirrored back. NPC sync suppresses new
-ambient spawns while receiving host updates and leaves existing actors intact.
-Pre-existing local NPCs may still differ between PCs.
+The first player to join the relay controls the nearby world. Both plugins and
+the relay must run v9. Check the version on the F9 panel. Older packets are
+discarded, so mixed versions can look like a connection timeout.
 
-## Connection quality
+| Feature | Behavior |
+|---|---|
+| Players | Each PC publishes its player every 34 ms. The receiver interpolates position, facing and aim, checks velocity against position changes, and drives the game's movement tasks. |
+| Mounts | Rider attachment, model and pose travel together. The guest reuses a streamed host horse when possible. |
+| Names | The tag uses the animated head bone, recent screen visibility and a camera obstruction check. The map blip remains available if a tag is hidden. |
+| Actions | Crouch, sprint, draw, holster and selected action nodes are replayed. Reload state suppresses conflicting tasks. |
+| Falls | Either client can report an observed fall. The other side requests a stagger-and-fall action on eligible living, unmounted humans. A cooldown prevents bouncing the same reaction back. |
+| Gunfire | The game reports shooting and ammo changes. The plugin sends the target point and source identity, then schedules a short shooting task. NPC direction is estimated from the actor axis. |
+| NPCs | The host selects up to 48 streamed actors within 85 m of either player, prioritizing nearby and active actors. It refreshes the list roughly every 100 ms. Health, death, draw state, weapon, crouch and falls travel with motion. Guest hits are checked against recent host actors. |
+| Doors | Local changes travel both ways. The host refreshes observed door states every three seconds to repair missed changes. |
+| Props | Up to 24 moved objects within the host's 55 m query volume are sampled every 250 ms. The guest matches existing objects by model and original location. |
+| World | Host time and weather are refreshed once a second. Clock drift above two in-game minutes triggers a correction. |
 
-The F9 panel shows the target playback buffer and estimated packet timing jitter.
-On a steady link the buffer covers one and a half snapshots (51 ms). It grows up to 170 ms as
-arrival times vary. Jitter measures variation in snapshot timing, not round-trip ping.
+### Avoiding duplicates
 
-Each snapshot packet includes up to two earlier samples. Events, chat, doors and NPC
-hits have independent ordering queues. A missing message can be retried without
-blocking other queues. After six attempts the sender stops retrying. The receiver
-skips unresolved gaps after 720 ms or when its 64-message queue fills.
+The host excludes the local player, the other player's replica and the remote
+mount from its NPC scan. The guest removes replicas after two consecutive
+omissions from the host list or an extended timeout. When the host list takes
+over, the guest suppresses ambient spawning and asks the game to remove
+eligible ambient actors if the guest is on foot. Disconnecting restores
+ambient spawning. Story actors and entities outside the stream can differ.
 
-When a partner disconnects or changes endpoints, the relay advances the remaining
-player's stream counter. Old packets cannot overwrite the new partner's state.
-Names refresh every two seconds so late joiners can see them.
+### Connection quality
 
-## Replication
+The F9 panel reports target playback delay and snapshot timing jitter. A
+steady link targets 51 ms of buffering. Delay adapts up to 170 ms and motion
+can coast for up to 42.5 ms across a gap. These readings do not measure ping.
 
-* **ped variation sync** — the peer's real model and variation travel on the wire, so any
-  ped the build can stream is replicated, not just the ten entries in the picker. An outfit
-  change is a variation write, not a respawn: the actor, blip and weapon survive it.
-* **task sync** — posture (crouch), drawn/holstered weapon and sprint state are replicated and
-  drive the matching engine tasks (`TASK_CROUCH`, `TASK_DRAW_HOLSTER_WEAPON`) on the replica,
-  with gait clamped while crouched.
-* **replica AI suppression** — perception and weapon/flee reactions are disabled, spawned tasks are
-  cleared, and an indefinite stand-still task holds the remote actor when it has no replicated
-  movement; locomotion still uses scripted movement tasks.
-* **host world state** — the first joined player publishes the engine clock and weather once a
-  second; the joiner is pulled onto them (`SET_TIME_OF_DAY` only when more than two minutes off,
-  `SET_WEATHER` on change). The games still simulate ambient populations independently.
-* **toggleable door deltas** — nearby doors are sampled by world-position probes; only observed
-  lock/open changes are sent, with repeated UDP delivery and local echo suppression. Disabled by
-  default; add `[Sync]` / `Doors=1` to `<game>/RDRCoop.ini` to enable.
-* **toggleable NPC snapshots** — the first connected player is assigned world authority and
-  publishes nearby actors enumerated by `worldGetAllActors` every 200 ms (55 m interest radius,
-  at most 24 actors). The peer creates AI-suppressed replicas and interpolates their poses.
-  Disabled by default; enable with `Npcs=1` in the same `[Sync]` section.
-* **toggleable prop deltas** — the world authority scans a 55 m volume every 500 ms and sends
-  only moved props (up to 24 per scan); the peer matches them by model and original world
-  position, then interpolates their transform. This requires the same world props to be streamed
-  on both clients; it does not spawn missing objects. Disabled by default; enable with `Props=1`.
-* **reliable events** — shots, death, normalized health and damage updates are resent every 120 ms
-  until acknowledged in the peer's next snapshot (at most 6 attempts).
-* position, heading, gait, aim, weapon, frozen state, name tags, friend blips, HUD
-* character selection on both sides (John, Jack, Bonnie, Landon, Irish, Uncle, outfits)
-* mounted state, horse archetype, interpolated horse pose/velocity and rider attachment
-* headless relay server with transfer stats:
-  `RDRCoopServer --host [bind-ipv4]` (defaults to all interfaces),
-  `--solo 127.0.0.1` (test partner), `--self-test`
+Each player packet includes up to two previous poses. Health and reactions,
+chat, door updates and NPC hits use separate ordered queues. Shots use a
+64-entry receipt bitmap so a late shot cannot block a newer one. The sender
+retries unacknowledged messages at 120 ms intervals, up to six attempts.
+The receiver drops stale shots and skips unresolved ordered gaps after
+720 ms or when a 64-message queue fills.
 
-Replication defaults: 34 ms send interval (~29.4 Hz), 51 to 170 ms target delay and a 9 m
-threshold for resetting motion history.
+## Limits
 
-## Limitations
-
-* the remote actor is still driven by script tasks (`MoveTo`) and hard snaps (`Teleport`) for
-  discontinuities; animation phase and foot placement never match
-* health changes and damage to the remote replica are relayed; hit attribution, limb damage,
-  hit reactions and ragdoll control are not yet synchronized
-* bounty/wanted state, horse whistling and interactive props are not synchronized;
-  no verified bounty-state accessor is available yet
-* missions/quests are not synchronised; each game runs its own scripts
+This is experimental free roam. Both games run local scripts, navigation,
+collision, animation and physics. The same task can produce different foot
+placement, impacts or falls. A shot event carries a target, not a recorded
+projectile path. Arbitrary animation clips, exact reload timing, ragdoll bones,
+mission progress, wanted levels and bounty are not mirrored. Clock and
+weather synchronization cannot make two independent saves identical.
 
 Parked research: [`recon/RAGE_NET_SALVAGE.md`](recon/RAGE_NET_SALVAGE.md) maps the
 RAGE networking code that still ships inside `RDR.exe` (`snuSocket`, `NetSession`,
@@ -154,16 +135,13 @@ Controls:
 | `F12` | cycle your character |
 | `Up` / `Down` / `Tab` | move the selection |
 | `Enter` | edit IP / join / use selection |
-| `Esc` | cancel editing or toggle the co-op HUD while online. Disconnect for normal pause. |
+| `Esc` | dismiss all co-op panels and editors |
 
-While the HUD is visible, keyboard and mouse input are reserved and player control is disabled
-so game binds do not also fire; the previous controllable state is restored when hidden. Press
-`F9` to hide the HUD and restore normal gameplay input.
+Logs go to `<game>/RDRCoop.log`. During on-foot replication the plugin records
+position error, vertical error, speed and actor visibility every five seconds.
 
-Logs go to `<game>/RDRCoop.log`.
-
-Optional runtime settings are read from `<game>/RDRCoop.ini` at plugin startup. Door sync is
-disabled by default; add:
+The following channels default to on. To disable one, change its value to
+`0` in `<game>/RDRCoop.ini` and restart the game. Use the same settings on both PCs.
 
 ```ini
 [Sync]
@@ -171,6 +149,15 @@ Doors=1
 Npcs=1
 Props=1
 ```
+
+## Two-PC check
+
+1. Join with matching v9 builds. Verify that only one partner and one friend blip appear.
+2. Run, turn and stop beside a landmark. Compare the final position and the playback error in the log.
+3. Press Esc repeatedly with the panel closed, then while editing a name. Test movement after each press.
+4. Move behind a building and crouch. The tag should disappear when obstructed and follow the head when visible.
+5. Check falls in both directions. Look for one reaction and a clean return to movement.
+6. Reconnect in a populated area. Check that the host list converges, including after leaving the area.
 
 ## Layout
 
