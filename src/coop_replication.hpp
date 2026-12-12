@@ -202,6 +202,40 @@ struct MenuControl {
     }
 };
 
+// Only select riders alongside a live mount. A pair near the roster limit
+// may consume the last two slots even if the horse sorts behind the cutoff.
+inline std::size_t selectNpcs(std::span<const std::pair<float, NpcSnapshot>> sorted,
+                              std::span<NpcSnapshot> output) {
+    std::size_t count{};
+    const auto selected = [&](Entity id) {
+        for (const auto& npc : output.first(count)) if (npc.id == id) return true;
+        return false;
+    };
+    for (const auto& entry : sorted) {
+        if (count == output.size()) break;
+        const auto& npc = entry.second;
+        if (selected(npc.id)) continue;
+        if (npc.mountId) {
+            const auto horse = std::find_if(sorted.begin(), sorted.end(), [&](const auto& item) {
+                return item.second.id == npc.mountId && !(item.second.flags & (NpcDead | NpcHuman));
+            });
+            if (horse == sorted.end()) continue;
+            if (!selected(npc.mountId)) {
+                if (count + 2 > output.size()) continue;
+                output[count++] = horse->second;
+            }
+        }
+        output[count++] = npc;
+    }
+    return count;
+}
+
+inline bool tagProjection(float x, float y, float cx, float cy) {
+    return std::isfinite(x) && std::isfinite(y) && std::isfinite(cx) && std::isfinite(cy) &&
+           x >= 0.f && x <= 1.f && y >= 0.f && cy > y && cy <= 1.f &&
+           cx >= 0.f && cx <= 1.f && std::abs(cx - x) <= 0.12f;
+}
+
 inline bool reservedActor(int actor, int local, int remote, int remoteMount) {
     return !actor || actor == local || actor == remote || actor == remoteMount;
 }

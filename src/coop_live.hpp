@@ -12,6 +12,7 @@ inline constexpr u16 Port = 27015;
 inline constexpr u64 ConnectTimeoutMs = 8000;
 inline constexpr u32 TargetBuild = 49788435;
 inline constexpr u32 Magic = 0x31434452;
+// v11 replaces the redundant NPC ID with a mount link and adds intoxication.
 // v10 adds mount health and ride-scoped impacts.
 // v9 carries timed reactions, shot targets and NPC activity.
 // v8 adds a relay stream generation to the common header.
@@ -20,7 +21,7 @@ inline constexpr u32 Magic = 0x31434452;
 // v5 adds reliable door-state deltas to v4 mount and host-world sync.
 // v4 adds mount state and host World messages to v3 state batches.
 // v3 adds challenge-bound heartbeats and reliable health/damage events to v2.
-inline constexpr u16 Version = 10;
+inline constexpr u16 Version = 11;
 inline constexpr std::size_t LiveHeaderBytes = 35;
 inline constexpr u8 SnapshotsPerPacket = 3;
 inline constexpr u8 NpcsPerPacket = 8;
@@ -68,13 +69,13 @@ inline constexpr u16 LivePoseFlags = Aiming | GoldWeapon | Frozen | TestPartner;
 // task the peer is in instead of guessing from velocity.
 inline constexpr u16 Crouched = 1, Drawn = 2, Sprinting = 4, Mounted = 8,
                      Airborne = 16, Jumping = 32, Fallen = 64, Reloading = 128,
-                     DoorKick = 256, HatIdle = 512;
+                     DoorKick = 256, HatIdle = 512, Drunk = 1024;
 inline constexpr u16 LiveActivity = Crouched | Drawn | Sprinting | Mounted |
-                                    Airborne | Jumping | Fallen | Reloading | DoorKick | HatIdle;
+                                    Airborne | Jumping | Fallen | Reloading | DoorKick | HatIdle | Drunk;
 inline constexpr i16 NoMount = -1;
 inline constexpr u8 NpcDead = 1, NpcCrouched = 2, NpcDrawn = 4, NpcFallen = 8,
-                    NpcReloading = 16, NpcHuman = 32;
-inline constexpr u8 NpcFlags = NpcDead | NpcCrouched | NpcDrawn | NpcFallen | NpcReloading | NpcHuman;
+                    NpcReloading = 16, NpcHuman = 32, NpcDrunk = 64;
+inline constexpr u8 NpcFlags = NpcDead | NpcCrouched | NpcDrawn | NpcFallen | NpcReloading | NpcHuman | NpcDrunk;
 
 enum class EventKind : u8 {
     ShotFired = 1, Died = 2, Reloaded = 3, Whistled = 4, Health = 5, Damage = 6, Knockdown = 7,
@@ -156,7 +157,7 @@ struct DoorDelta {
     bool operator==(const DoorDelta&) const = default;
 };
 struct NpcSnapshot {
-    Entity id{};
+    Entity id{}, mountId{};
     i16 model{-1}, variation{};
     u16 healthPermille{1000};
     u8 flags{};
@@ -164,6 +165,11 @@ struct NpcSnapshot {
     i16 weapon{NoWeapon};
     u32 tick{};
 };
+inline bool validNpcLinks(const NpcSnapshot& npc) {
+    if (npc.mountId && (npc.mountId == npc.id || (npc.flags & NpcDead))) return false;
+    return (npc.flags & NpcHuman) || (!npc.mountId && !(npc.flags & NpcDrunk));
+}
+
 struct ReceivedNpc {
     NpcSnapshot sample{};
     u64 receivedAt{};
@@ -374,7 +380,7 @@ inline std::optional<Datagram> encode(const MessageData& data) {
         writer.put(data.npcCount, 1);
         for (u8 i = 0; i < data.npcCount; ++i) {
             const auto& npc = data.npcs[i];
-            if (!npc.id || npc.pose.id != npc.id || !knownModel(npc.model) ||
+            if (!npc.id || !validNpcLinks(npc) || npc.pose.id != npc.id || !knownModel(npc.model) ||
                 !knownVariation(npc.variation) || npc.healthPermille > 1000 ||
                 (npc.flags & ~NpcFlags) || !knownWeapon(npc.weapon) || npc.pose.parent || npc.pose.attachmentRevision ||
                 npc.pose.flags) return {};
@@ -382,7 +388,7 @@ inline std::optional<Datagram> encode(const MessageData& data) {
                 if (data.npcs[previous].id == npc.id) return {};
             const auto snapshot = encodeSnapshot(0, npc.id, {&npc.pose, 1});
             if (!snapshot) return {};
-            writer.put(npc.id, 4);
+            writer.put(npc.mountId, 4); // pose already contains the NPC ID
             writer.put(static_cast<u16>(npc.model), 2);
             writer.put(static_cast<u16>(npc.variation), 2);
             writer.put(npc.healthPermille, 2);
@@ -546,19 +552,21 @@ inline std::optional<MessageData> decode(std::span<const u8> bytes) {
             payload[0] = 1;
             for (u8 i = 0; i < count; ++i) {
                 auto& npc = data.npcs[i];
-                npc.id = reader.scalar<u32>();
+                npc.mountId = reader.scalar<u32>();
                 npc.model = reader.scalar<i16>();
                 npc.variation = reader.scalar<i16>();
                 npc.healthPermille = reader.scalar<u16>();
                 npc.flags = reader.scalar<u8>();
                 npc.weapon = reader.scalar<i16>();
                 npc.tick = reader.scalar<u32>();
-                if (!npc.id || !knownModel(npc.model) || !knownVariation(npc.variation) ||
+                if (!knownModel(npc.model) || !knownVariation(npc.variation) ||
                     npc.healthPermille > 1000 || (npc.flags & ~NpcFlags) || !knownWeapon(npc.weapon)) return {};
                 for (std::size_t b = 0; b < PoseBytes; ++b) payload[b + 1] = reader.bytes[b];
                 reader.bytes = reader.bytes.subspan(PoseBytes);
-                if (!decodeSnapshot(Reader{payload}, {&npc.pose, 1}) || npc.pose.id != npc.id ||
+                if (!decodeSnapshot(Reader{payload}, {&npc.pose, 1}) ||
                     npc.pose.parent || npc.pose.attachmentRevision || npc.pose.flags) return {};
+                npc.id = npc.pose.id;
+                if (!validNpcLinks(npc)) return {};
                 for (u8 previous = 0; previous < i; ++previous)
                     if (data.npcs[previous].id == npc.id) return {};
             }

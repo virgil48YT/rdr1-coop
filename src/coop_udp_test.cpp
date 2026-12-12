@@ -49,7 +49,7 @@ bool motionHistoryTest() {
         return false;
 
     auto mounted = player(2, Characters[0].model, Characters[0].outfit, NoWeapon);
-    mounted.activity = Mounted;
+    mounted.activity = Mounted | Drunk;
     mounted.pose.attachmentRevision = 4;
     mounted.mountModel = 511;
     mounted.mountId = 431;
@@ -67,7 +67,7 @@ bool motionHistoryTest() {
     state.samples[0] = mounted;
     const auto packet = encode(state);
     const auto decoded = packet ? decode(packet->view()) : std::nullopt;
-    if (!decoded || !(decoded->samples[0].activity & Mounted) ||
+    if (!decoded || decoded->samples[0].activity != (Mounted | Drunk) ||
         decoded->samples[0].mountModel != mounted.mountModel ||
         decoded->samples[0].mountId != 431 || decoded->samples[0].hostMount != 222 ||
         decoded->samples[0].mountHealth != 715 ||

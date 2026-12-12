@@ -5,7 +5,7 @@ Two-player co-op for **Red Dead Redemption 1 PC, build `1.0.42.49788435`**, buil
 Play Story Mode with a friend on a LAN or private VPN. Each PC runs its own
 save and renders the other player. Mission progress stays local.
 
-**Protocol v10 requires matching builds of both plugins and the relay.** Upgrade all
+**Protocol v11 requires matching builds of both plugins and the relay.** Upgrade all
 three together. Older builds will time out. Back up your saves before testing.
 
 ## Quick start
@@ -17,7 +17,7 @@ three together. Older builds will time out. Back up your saves before testing.
 4. Use **F9** to edit your name and **/** for chat. To test alone, start
    `RDRCoopServer.exe --solo 127.0.0.1` instead and join `127.0.0.1`.
 
-## What v10 synchronizes
+## What v11 synchronizes
 
 **F9** opens and closes the panel. **Esc** dismisses the panel, chat or editor.
 With those closed, Esc opens the Story Mode menu. While connected, the plugin
@@ -26,7 +26,7 @@ controls while the menu is visible and releases its own lock on exit.
 You can still take damage in the menu. Offline pause behavior is unchanged.
 
 The first player to join the relay controls the nearby world. Both plugins and
-the relay must run v10. Check the version on the F9 panel. Older packets are
+the relay must run v11. Check the version on the F9 panel. Older packets are
 discarded, so mixed versions can look like a connection timeout.
 
 | Feature | Behavior |
@@ -34,12 +34,12 @@ discarded, so mixed versions can look like a connection timeout.
 | Players | Each PC publishes its player every 34 ms. The receiver interpolates position, facing and aim, checks velocity against position changes, and adjusts speed separately from navigation. Straight runs reuse the existing task until the destination gets close. Turns and stops can interrupt it. |
 | Mounts | The rider sends current horse identity, health, pose and a new revision for each ride. Either side can report damage or a fall. The rider checks the ride ID before applying it. A guest riding a streamed host horse sends its roster ID so the host can reuse it. |
 | Names | The tag uses the animated head bone, recent screen visibility and a camera obstruction check. The map blip remains available if a tag is hidden. |
-| Actions | Crouch, sprint, draw, holster and selected action nodes are replayed. Reload state suppresses conflicting tasks. |
+| Actions | Crouch, sprint, draw, holster, intoxication and selected action nodes are replayed. Reload state suppresses conflicting tasks. |
 | Falls | Either client can report an observed fall. The other side requests a stagger-and-fall action on eligible living, unmounted humans. A cooldown prevents bouncing the same reaction back. |
 | Gunfire | The game reports shooting and ammo changes. The plugin sends the target point and source identity, then schedules a short shooting task. NPC direction is estimated from the actor axis. |
-| NPCs | The host selects up to 48 streamed actors within 85 m of either player, prioritizing nearby and active actors. It refreshes the list roughly every 100 ms. Health, death, draw state, weapon, crouch and falls travel with motion. Guest hits are checked against recent host actors. |
+| NPCs | The host selects up to 48 streamed actors within 85 m of either player, prioritizing nearby and active actors. It refreshes the list roughly every 100 ms. Health, death, draw state, weapon, crouch, intoxication and falls travel with motion. NPC riders use the horse from the host roster. The horse drives movement while mounted. Guest hits are checked against recent host actors. |
 | Doors | Local changes travel both ways. The host refreshes observed door states every three seconds to repair missed changes. |
-| Props | Up to 24 moved objects within the host's 55 m query volume are sampled every 250 ms. The guest matches existing objects by model and original location. |
+| Props | Up to 24 moved objects within the host's 55 m query volume are sampled every 250 ms. The guest matches existing movable props by model and original location. Fixed props are skipped. |
 | World | Host time and weather are refreshed once a second. Clock drift above two in-game minutes triggers a correction. |
 
 ### Avoiding duplicates
@@ -157,7 +157,7 @@ Props=1
 
 ## Two-PC check
 
-1. Join with matching v10 builds. Verify that only one partner and one friend blip appear.
+1. Join with matching v11 builds. Verify that only one partner and one friend blip appear.
 2. Run, turn and stop beside a landmark. Compare the final position and the playback error in the log.
 3. Open the native menu beside a moving partner. Check that the partner keeps moving,
    the menu takes input and the local character stays under menu control. Close the
@@ -168,7 +168,10 @@ Props=1
 6. Test partial horse damage and a fatal hit with each player as rider. Check for
    one horse, a fall on both PCs and no remount. Repeat with a borrowed host horse
    and verify a quick switch to a different horse rejects late hits.
-7. Reconnect in a populated area. Check that the host list converges, including after leaving the area.
+7. Approach a mounted NPC from both PCs. Check that the rider sits on one horse,
+   then follows the host dismount. Check intoxication and recovery on a player.
+8. Move a loose crate near a fixed object and check that only the crate moves.
+9. Reconnect in a populated area. Check that the host list converges, including after leaving the area.
 
 ## Layout
 
@@ -181,7 +184,12 @@ recon/   generated maps: RVA tables, vtable slots, native hashes, caller graphs
 
 ## Tooling
 
-The `tools/` scripts analyse a local `RDR.exe` and regenerate everything in
+With a local PC multiplayer devkit, run
+`python tools/check_devkit.py "path/to/rdr1_mp_devkit"` to compare plugin argument
+counts with the extracted script corpus. The checker only reads local files.
+See [native checks](recon/verified_sync_natives.md) for the v11 findings.
+
+The executable analysis scripts analyse a local `RDR.exe` and regenerate everything in
 `recon/`. They require `python` and `capstone`:
 
 ```bash

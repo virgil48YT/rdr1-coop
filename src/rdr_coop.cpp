@@ -76,6 +76,8 @@ constexpr UINT64 BonePosition = 0x30516389, CameraProbe = 0x720F2CA7;
 constexpr UINT64 BlipName = 0xDC249B12, Project = 0xBB3CDF72;
 constexpr UINT64 IsPaused = 0x57246C02, UnpauseGame = 0x0BF2CD82;
 constexpr UINT64 CutscenePlaying = 0xA61FA36B;
+constexpr UINT64 Horse = 0xDB0D0478, GetRider = 0x88A283E5;
+constexpr UINT64 IsDrunk = 0xFF07D58C, SetDrunk = 0x9F57742C;
 constexpr UINT64 IsRiding = 0xA6BBE769, GetMount = 0xDD31EC4E;
 constexpr UINT64 ActorMountActor = 0xC28242F4, ActorDismountNow = 0x0666B436;
 constexpr UINT64 IsCrouching = 0xF6BF4242, IsWeaponDrawn = 0xAB5FB5AC, IsDead = 0x0D798FFE;
@@ -116,7 +118,7 @@ constexpr UINT64 LocatePhysInsts = 0xC5E372BC, GetObjectModelName = 0x5C4262F9;
 constexpr UINT64 GetObjectPosition = 0x31201B4C, GetObjectOrientation = 0x27B7D6D6;
 constexpr UINT64 SetObjectPosition = 0xC5D796F8, SetObjectOrientation = 0xC8A4EE74;
 constexpr UINT64 GetPropVelocity = 0x5AEA8801, SetPropVelocity = 0x28425D8C;
-constexpr UINT64 CreateProp = 0xE351587D;
+constexpr UINT64 AsProp = 0xA7E9DA22, PropFixed = 0xBD2FFD8C;
 }
 
 std::atomic_bool menuVisibleForInput{true};
@@ -152,7 +154,7 @@ bool setActorHealthPermille(Actor actor, u16 health, bool onlyDecrease) {
 Actor playerActor() {
     // On this PC build the handler reads the local story controller directly.
     // GET_LOCAL_SLOT looks for a network slot, which is absent in Story Mode.
-    const auto actor = native<Actor>(N::PlayerActor);
+    const auto actor = native<Actor>(N::PlayerActor, 0);
     return valid(actor) ? actor : 0;
 }
 
@@ -478,6 +480,11 @@ public:
                 lastRemoteHealth_ = *health;
             }
         }
+        const bool drunk = (state.activity & Drunk) != 0;
+        if (drunk != drunk_) {
+            native<void>(N::SetDrunk, actor_, BOOL(drunk));
+            drunk_ = drunk;
+        }
         // Observe the horse before ragdoll, shooting and task early-outs.
         ejection_.advance(actor_, now);
         const Ride ride{state.mountId, pose.attachmentRevision};
@@ -738,6 +745,10 @@ private:
 
         if (!horseMatches(mountActor_, pose.model) || riddenBy(local) == mountActor_) return false;
         if (native<BOOL>(N::IsDead, mountActor_)) return true;
+        if (native<BOOL>(N::Horse, mountActor_)) {
+            const auto rider = native<Actor>(N::GetRider, mountActor_);
+            if (valid(rider) && rider != actor_) return false;
+        }
         const auto actual = position(mountActor_);
         if (!finite(actual)) return false;
         const float vx = pose.velocity[0], vz = pose.velocity[2];
@@ -785,7 +796,7 @@ private:
         actor_ = 0;
         model_ = variation_ = pendingModel_ = -1;
         weapon_ = NoWeapon;
-        aiming_ = gold_ = moving_ = crouched_ = drawn_ = false;
+        drunk_ = aiming_ = gold_ = moving_ = crouched_ = drawn_ = false;
         standing_ = false;
         hasTarget_ = false;
         stride_ = {};
@@ -904,7 +915,7 @@ private:
     i16 mountModel_{-1}, pendingMountModel_{-1};
     i16 reported_{-1};  // last ped whose clamped variation was logged
     i16 weapon_{NoWeapon};
-    bool alternate_{}, aiming_{}, gold_{}, moving_{}, standing_{}, crouched_{}, drawn_{};
+    bool drunk_{}, alternate_{}, aiming_{}, gold_{}, moving_{}, standing_{}, crouched_{}, drawn_{};
     Stride stride_, mountStride_;
     Vector3 stallOrigin_{};
     bool hasTarget_{};
@@ -1156,6 +1167,8 @@ public:
                 if (valid(npc.actor)) native<void>(N::SetVariation, npc.actor, int(npc.variation));
             }
             npc.membership.observe(sample.tick);
+            if (npc.mountId != sample.mountId) npc.nextAttach = 0;
+            npc.mountId = sample.mountId;
             npc.flags = sample.flags;
             npc.weapon = sample.weapon;
             lastNpcAt_ = npc.lastReceived = received.receivedAt;
@@ -1245,9 +1258,11 @@ private:
         Actor actor{};
         i16 model{-1}, variation{-1}, pendingModel{-1};
         u16 health{1000}, appliedHealth{0xffff};
-        u64 lastReceived{}, requestAt{}, retryAt{}, nextMove{}, nextAiControl{};
+        Entity mountId{};
+        Stride stride;
+        u64 lastReceived{}, requestAt{}, retryAt{}, nextAttach{}, nextAiControl{};
         float heading{NAN};
-        bool dead{}, killed{}, moving{}, standing{true};
+        bool horse{}, dead{}, killed{}, moving{}, standing{true};
         u8 flags{}, appliedFlags{};
         Membership membership;
         i16 weapon{NoWeapon}, equipped{NoWeapon};
@@ -1304,6 +1319,12 @@ private:
             if (native<BOOL>(N::IsDead, actor)) sample.flags |= NpcDead;
             if (native<BOOL>(N::Human, actor)) {
                 sample.flags |= NpcHuman;
+                if (native<BOOL>(N::IsDrunk, actor)) sample.flags |= NpcDrunk;
+                if (!(sample.flags & NpcDead)) {
+                    const auto horse = riddenBy(actor);
+                    if (valid(horse) && native<BOOL>(N::Horse, horse))
+                        sample.mountId = static_cast<Entity>(horse);
+                }
                 if (native<BOOL>(N::IsCrouching, actor)) sample.flags |= NpcCrouched;
                 if (native<BOOL>(N::IsWeaponDrawn, actor)) sample.flags |= NpcDrawn;
                 if (native<BOOL>(N::ReloadingNow, actor)) sample.flags |= NpcReloading;
@@ -1319,9 +1340,8 @@ private:
         std::sort(nearby.begin(), nearby.end(),
                   [](const auto& a, const auto& b) { return a.first < b.first; });
         std::array<NpcSnapshot, MaxNearbyNpcs> samples{};
-        const auto countToSend = std::min(samples.size(), nearby.size());
+        const auto countToSend = selectNpcs(nearby, samples);
         for (std::size_t i = 0; i < countToSend; ++i) {
-            samples[i] = nearby[i].second;
             auto& source = published_[samples[i].id];
             if (source.model != samples[i].model) source = {};
             source.actor = static_cast<Actor>(samples[i].id);
@@ -1374,6 +1394,7 @@ private:
             return false;
         }
         npc.actor = actor;
+        npc.horse = native<BOOL>(N::Horse, actor) != FALSE;
         native<void>(N::SetVariation, actor, int(npc.variation));
         native<void>(N::Invulnerable, actor, FALSE);
         native<void>(N::SetDrawActor, actor, TRUE);
@@ -1384,7 +1405,7 @@ private:
         npc.heading = NAN;
         npc.appliedHealth = 0xffff;
         npc.killed = false;
-        npc.nextMove = now;
+        npc.nextAttach = 0;
         return true;
     }
 
@@ -1447,11 +1468,46 @@ private:
                     native<void>(N::PutWeaponInHand, npc.actor, int(npc.weapon), 0);
                 }
             }
+            if (changed & NpcDrunk)
+                native<void>(N::SetDrunk, npc.actor, BOOL((npc.flags & NpcDrunk) != 0));
             if (changed & NpcCrouched)
                 native<void>(N::TaskCrouch, npc.actor, BOOL((npc.flags & NpcCrouched) != 0));
             if (changed & NpcDrawn)
                 native<void>(N::TaskDrawWeapon, npc.actor, BOOL((npc.flags & NpcDrawn) != 0));
             npc.appliedFlags = npc.flags;
+            // A mounted rider must never run a second navigation task.
+            const auto current = riddenBy(npc.actor);
+            if (npc.mountId || current) {
+                npc.moving = npc.standing = false;
+                const auto horse = replicas_.find(npc.mountId);
+                if (npc.mountId && horse == replicas_.end()) return;
+                const Actor target = npc.mountId ? horse->second.actor : 0;
+                if (current && current != target) {
+                    if (now >= npc.nextAttach) {
+                        native<void>(N::ActorDismountNow, npc.actor);
+                        npc.nextAttach = now + 250;
+                    }
+                    return;
+                }
+                if (!target || current || now < npc.nextAttach || horse->second.dead ||
+                    !horse->second.horse || (horse->second.flags & NpcHuman) || !valid(target) ||
+                    native<BOOL>(N::IsDead, target) || native<BOOL>(N::IsPlayer, target) ||
+                    valid(native<Actor>(N::GetRider, target))) return;
+                const auto saddle = position(target);
+                const auto gap = distanceSquared(saddle, position(npc.actor));
+                const Vector3 hostPosition{pose.position[0], pose.position[1], pose.position[2]};
+                if (!std::isfinite(gap) || !finite(hostPosition) ||
+                    distanceSquared(saddle, hostPosition) > 8.f * 8.f) return;
+                native<void>(N::ClearTask, npc.actor);
+                // The horse can travel well ahead while the rider model streams.
+                if (gap > 8.f * 8.f) {
+                    NativeVector destination(hostPosition);
+                    native<void>(N::Teleport, npc.actor, destination.data(), FALSE, FALSE, FALSE);
+                }
+                native<void>(N::ActorMountActor, npc.actor, target);
+                npc.nextAttach = now + 600;
+                return;
+            }
             if (npc.flags & NpcReloading) return;
         }
 
@@ -1470,23 +1526,20 @@ private:
             native<void>(N::Teleport, npc.actor, destination.data(), FALSE, FALSE, FALSE);
             npc.standing = false;
             npc.moving = false;
-            npc.nextMove = now;
         }
-        const float vx = pose.velocity[0], vz = pose.velocity[2];
-        const auto drive = steer(snapped ? 0.f : target.x - actual.x, snapped ? 0.f : target.z - actual.z,
-                                 vx, vz, npc.moving, false, false);
-        const bool moving = drive.moving;
-        if (moving && (!npc.moving || now >= npc.nextMove)) {
+        const auto course = npc.stride.plan(now, target.x, target.z,
+            snapped ? 0.f : target.x - actual.x, snapped ? 0.f : target.z - actual.z,
+            pose.velocity[0], pose.velocity[2], npc.moving, npc.horse, false, (npc.flags & NpcCrouched) != 0);
+        const bool moving = course.gait != 0;
+        if (course.issue) {
             if (npc.standing) native<void>(N::ClearTask, npc.actor);
-            const Vector3 lead{target.x + drive.x, target.y, target.z + drive.z};
-            const float desired = drive.speed;
-            const int gait = desired > 3.8f ? 3 : desired > 1.65f ? 2 : 1;
-            NativeVector destination(lead);
-            native<void>(N::MoveTo, npc.actor, destination.data(), gait);
-            native<void>(N::OverrideSpeed, npc.actor, desired);
-            npc.nextMove = now + 150;
+            NativeVector destination({course.x, target.y, course.z});
+            native<void>(N::MoveTo, npc.actor, destination.data(), course.gait);
             npc.standing = false;
-        } else if (!moving && !npc.standing) {
+        }
+        if (course.adjust) native<void>(N::OverrideSpeed, npc.actor, course.speed);
+        if (!moving && !npc.standing) {
+            if (npc.moving) native<void>(N::ClearTask, npc.actor);
             native<void>(N::TaskStandStill, npc.actor, -1.f, 0, 0);
             npc.standing = true;
         }
@@ -1535,6 +1588,7 @@ public:
     void reset() {
         for (auto& [id, prop] : replicas_) {
             (void)id;
+            if (!movableProp(prop.object)) continue;
             setPosition(prop.object, prop.localPosition);
             setOrientation(prop.object, prop.localOrientation);
         }
@@ -1567,7 +1621,7 @@ public:
                 distanceSquared(center, nativeVector(sample.position)) > 120.f * 120.f)
                 continue;
             auto found = replicas_.find(sample.id);
-            if (found != replicas_.end() && !native<BOOL>(N::ObjectValid, found->second.object)) {
+            if (found != replicas_.end() && !movableProp(found->second.object)) {
                 replicas_.erase(found);
                 found = replicas_.end();
             }
@@ -1598,7 +1652,7 @@ public:
 
         for (auto it = replicas_.begin(); it != replicas_.end();) {
             auto& replica = it->second;
-            if (!native<BOOL>(N::ObjectValid, replica.object)) {
+            if (!movableProp(replica.object)) {
                 it = replicas_.erase(it);
                 continue;
             }
@@ -1688,15 +1742,20 @@ private:
 
     bool openQuery(Query& query, const Vec& center, const Vec& extents) {
         if (!ensureLayout()) return false;
-        const auto shape = std::bit_cast<float>(u32{2});
-        query.volume = native<int>(N::CreateVolumeInLayout, layout_, "RDRCoopPropVolume",
-            shape, center[0], center[1], center[2], 0.f, 0.f, 0.f,
-            extents[0], extents[1], extents[2]);
+        // The PC script VM packs each value vector into two 64-bit slots.
+        query.volume = native<int>(N::CreateVolumeInLayout, layout_, "RDRCoopPropVolume", 2,
+            Vector2{center[0], center[1]}, center[2], Vector2{}, 0.f,
+            Vector2{extents[0], extents[1]}, extents[2]);
         if (!query.volume || !native<BOOL>(N::IsVolumeValid, query.volume)) return false;
         query.objectSet = native<int>(N::CreateObjectSet, "RDRCoopPropSet", layout_, -1, TRUE);
         if (!query.objectSet || !native<BOOL>(N::IsObjectSetValid, query.objectSet)) return false;
         native<int>(N::LocatePhysInsts, query.objectSet, query.volume, "", 1);
         return true;
+    }
+
+    static bool movableProp(int object) {
+        return object && native<BOOL>(N::ObjectValid, object) &&
+               native<int>(N::AsProp, object) == object && !native<BOOL>(N::PropFixed, object);
     }
 
     static bool modelName(int object, std::array<char, PropModelNameBytes>& output) {
@@ -1727,7 +1786,7 @@ private:
         float bestDistance = 2.5f * 2.5f;
         for (int i = 0; i < count; ++i) {
             const int object = native<int>(N::GetIndexedObjectInObjectSet, i, query.objectSet);
-            if (!object || !native<BOOL>(N::ObjectValid, object) || objectInUse(object)) continue;
+            if (!movableProp(object) || objectInUse(object)) continue;
             std::array<char, PropModelNameBytes> objectModel{};
             if (!modelName(object, objectModel) || objectModel != model) continue;
             const auto point = readVector(N::GetObjectPosition, object);
@@ -1754,7 +1813,7 @@ private:
         nearby.reserve(24);
         for (int i = 0; i < count; ++i) {
             const int object = native<int>(N::GetIndexedObjectInObjectSet, i, query.objectSet);
-            if (!object || !native<BOOL>(N::ObjectValid, object)) continue;
+            if (!movableProp(object)) continue;
             std::array<char, PropModelNameBytes> model{};
             if (!modelName(object, model)) continue;
             const auto point = readVector(N::GetObjectPosition, object);
@@ -1863,6 +1922,7 @@ std::optional<Sample> capture(Actor actor, Mode mode, LocalAttachment& attachmen
     sample.model = static_cast<i16>(native<int>(N::ActorEnum, actor));
     if (!knownModel(sample.model)) return {};
     sample.variation = static_cast<i16>(std::clamp(outfit(actor, sample.model), 0, 63));
+    if (native<BOOL>(N::IsDrunk, actor)) sample.activity |= Drunk;
     if (native<BOOL>(N::IsCrouching, actor)) sample.activity |= Crouched;
     if (native<BOOL>(N::IsWeaponDrawn, actor)) sample.activity |= Drawn;
     if (native<BOOL>(N::IsJumping, actor)) sample.activity |= Jumping;
@@ -1941,8 +2001,9 @@ void nameTag(Actor actor, Actor local, const char* text) {
     const auto origin = readVector(N::CameraPosition, cam);
     const auto forward = readVector(N::CameraDirection, cam);
     if (!finite(origin) || !finite(forward) || distanceSquared(head, origin) > 65.f * 65.f) return;
-    NativeVector hit, source(origin), endpoint(head);
-    if (native<BOOL>(N::CameraProbe, hit.data(), source.data(), endpoint.data(), local, 6)) {
+    NativeVector hit;
+    if (native<BOOL>(N::CameraProbe, hit.data(), Vector2{origin.x, origin.y}, origin.z,
+                     Vector2{head.x, head.y}, head.z, local, 6)) {
         const auto obstruction = hit.result();
         if (!finite(obstruction) || distanceSquared(obstruction, head) > 0.35f * 0.35f) return;
     }
@@ -1952,12 +2013,12 @@ void nameTag(Actor actor, Actor local, const char* text) {
     if (!(depth > 0.4f)) return;
     float x = NAN, y = NAN;
     NativeVector point(head);
-    if (!native<int>(N::Project, point.data(), &x, &y)) return;
+    // This build writes X and Y without setting the native return slot.
+    native<void>(N::Project, point.data(), &x, &y);
     NativeVector chest(torso);
     float cx = NAN, cy = NAN;
-    if (!native<int>(N::Project, chest.data(), &cx, &cy) ||
-        !std::isfinite(cx) || !std::isfinite(cy) || cy <= y || cy > 1.f ||
-        cx < 0.f || cx > 1.f || std::abs(cx - x) > 0.12f) return;
+    native<void>(N::Project, chest.data(), &cx, &cy);
+    if (!tagProjection(x, y, cx, cy)) return;
     // A small screen-space gap stays consistent even at arm's length.
     y -= 0.022f;
     const float width = std::clamp(0.014f + 0.008f * static_cast<float>(std::strlen(text)),

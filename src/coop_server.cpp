@@ -465,21 +465,29 @@ int test(bool solo) {
         npc.model = static_cast<i16>(Characters[0].model);
         npc.healthPermille = 800;
         npc.weapon = 8;
-        npc.flags = NpcHuman | NpcCrouched | NpcDrawn;
+        npc.flags = NpcHuman | NpcDrawn | NpcDrunk;
+        npc.mountId = 0x3001;
         npc.pose.id = npc.id;
         npc.pose.rotation = packRotation({0.f, 0.f, 0.f, 1.f}).value();
         if (!quantizePosition({-17.f, 1.f, 8.f}, npc.pose.cell, npc.pose.positionCm)) return 10;
-        first.submitNpcs(std::span<const NpcSnapshot>(&npc, 1));
+        auto horse = npc;
+        horse.id = horse.pose.id = npc.mountId;
+        horse.model = 511;
+        horse.flags = 0;
+        horse.weapon = NoWeapon;
+        horse.mountId = 0;
+        const std::array pair{horse, npc};
+        first.submitNpcs(pair);
         bool npcRelayed{}, rosterRelayed{};
         for (u64 now = 3600; now < 4200 && (!npcRelayed || !rosterRelayed); now += 33) {
             first.poll(now, left);
             second.poll(now, right);
             server.tick(now);
             if (const auto roster = second.takeRoster())
-                rosterRelayed = roster->count == 1 && roster->contains(npc.id);
+                rosterRelayed = roster->count == 2 && roster->contains(npc.id) && roster->contains(horse.id);
             for (const auto& receivedNpc : second.takeNpcs())
                 if (receivedNpc.sample.id == npc.id &&
-                    receivedNpc.sample.model == npc.model &&
+                    receivedNpc.sample.mountId == horse.id && receivedNpc.sample.model == npc.model &&
                     receivedNpc.sample.healthPermille == npc.healthPermille &&
                     receivedNpc.sample.flags == npc.flags && receivedNpc.sample.tick &&
                     receivedNpc.sample.weapon == npc.weapon &&

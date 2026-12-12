@@ -100,6 +100,47 @@ void motionCurve() {
     check(poses.sample(10u, 0.5f, 0.034f)->position[0] > 0.06f, "velocity-aware turn");
 }
 
+void riderGroups() {
+    check(tagProjection(0.5f, 0.4f, 0.52f, 0.5f), "head above torso");
+    check(!tagProjection(NAN, 0.4f, 0.5f, 0.5f) &&
+          !tagProjection(0.5f, 0.4f, 0.7f, 0.5f) &&
+          !tagProjection(0.5f, 0.6f, 0.5f, 0.5f), "reject bad bone projection");
+    NpcSnapshot rider{}, horse{}, walker{};
+    rider.id = rider.pose.id = 1;
+    horse.id = horse.pose.id = rider.mountId = 2;
+    walker.id = walker.pose.id = 3;
+    rider.flags = NpcHuman | NpcDrunk;
+    walker.flags = NpcHuman;
+    for (auto* npc : {&rider, &horse, &walker}) {
+        npc->model = 101;
+        npc->pose.rotation = packRotation({0.f, 0.f, 0.f, 1.f}).value();
+    }
+    std::array<std::pair<float, NpcSnapshot>, 3> sorted{{{1.f, rider}, {2.f, walker}, {3.f, horse}}};
+    std::array<NpcSnapshot, 2> selected{};
+    check(selectNpcs(sorted, selected) == 2 && selected[0].id == 2 && selected[1].id == 1,
+          "rider brings horse across roster cutoff");
+    check(selectNpcs(sorted, std::span(selected).first(1)) == 1 && selected[0].id == 3,
+          "no orphan rider in last slot");
+    std::swap(sorted[0], sorted[2]);
+    std::array<NpcSnapshot, 3> all{};
+    check(selectNpcs(sorted, all) == 3 && all[2].id == 1, "avoid duplicate horse");
+    sorted[0].second.flags = NpcDead;
+    check(selectNpcs(sorted, all) == 2, "dead horse cannot carry rider");
+    MessageData batch{Message::Npc, 1, 2, 1};
+    batch.npcCount = 1;
+    batch.npcs[0] = rider;
+    auto packet = encode(batch);
+    check(packet && decode(packet->view()) && decode(packet->view())->npcs[0].mountId == 2 &&
+          decode(packet->view())->npcs[0].flags == rider.flags, "rider in separate chunk");
+    packet->bytes[LiveHeaderBytes + 1] = 1;
+    check(!decode(packet->view()), "reject self mount on receive");
+    batch.npcs[0].mountId = 1;
+    check(!encode(batch), "reject self mount");
+    batch.npcs[0].mountId = 2;
+    batch.npcs[0].flags = 0;
+    check(!encode(batch), "reject animal rider");
+}
+
 void gameplayTransitions() {
     MenuControl menu;
     check(menu.update(1, false, true) == ControlAction::None, "gameplay untouched");
@@ -340,6 +381,7 @@ int main(int argc, char** argv) try {
     reactions();
     shotLoss();
     motionCurve();
+    riderGroups();
     gameplayTransitions();
     replication();
     delivery();

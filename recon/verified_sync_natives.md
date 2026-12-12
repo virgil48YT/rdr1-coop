@@ -185,15 +185,9 @@ creates props with a model path, position, orientation, and final boolean.
 Together these verify volume-scoped physical-instance discovery and object-set
 iteration, not unrestricted enumeration of every world prop.
 
-The PC `dueling.c` calls to `CREATE_VOLUME_IN_LAYOUT` place the layout and name
-before the shape code, followed by position, rotation, and dimensions; the
-shape literal `2.802597E-45f` is the float representation of `2`. The bundled
-SDK/NativeDB expose this native as twelve `Any` slots, so the toggleable prop
-synchronizer invokes the verified hash with twelve scalar slots in that order:
-layout, name, shape, position XYZ, rotation XYZ, and dimensions XYZ. NativeDB
-and SDK do not provide stronger types for these slots. The implementation uses
-existing matching streamed objects only; it does not attempt to create a prop
-when no local match is found.
+The v11 review below corrects the volume argument layout recorded in earlier
+versions of this document. The plugin matches existing movable props and skips
+fixed objects.
 
 ## Ragdoll, incapacitation, and death
 
@@ -375,3 +369,31 @@ offset 0x29D6, PauseMenuScene is the argument to UI_POP. The plugin checks
 that layer for visibility too. It never pops it. This evidence establishes
 the layer names and call shapes. A two-PC test is needed to verify that the
 native menu remains interactive as simulation resumes.
+
+## v11 PC devkit review
+
+The local build 49788435 devkit contains 864 script listings. The checker
+counted 911,415 native calls with a hash and argument count, then compared
+the plugin's direct calls and vector reads against the most common count for
+each hash. The input helpers IS_BUTTON_DOWN and IS_RIGHT_MOUSE_DOWN and the
+projection helper _TRANSFORM_WORLD_TO_SCREEN have no matches in the listings.
+Counts alone cannot verify types, pointer layouts or in-game behavior.
+
+The repo PE reader and Capstone were used to inspect the installed
+1.0.42.49788435 executable at the handler RVAs from the kit. The VM uses
+eight-byte argument slots. These observations apply to this build.
+
+| Native | Evidence | Change |
+|---|---|---|
+| CAMERA_PROBE | All 5 script calls use 7 slots. Handler 0x355C20 reads the output pointer, two packed vectors, owner and flag through offset 0x30. | Pass each input as XY and Z. |
+| CREATE_VOLUME_IN_LAYOUT | 9,842 calls use 9 slots. One listing reports 20. Handler 0x22BD30 reads three packed vectors through offset 0x40. | Pass layout, name, shape and three XY/Z pairs. |
+| _TRANSFORM_WORLD_TO_SCREEN | Handler 0x202D10 writes two float outputs without setting the native return slot. | Validate screen coordinates and bone order directly. |
+| GET_PLAYER_ACTOR | 2,855 calls supply one argument. This handler reads the local controller directly. | Pass Story Mode slot zero to match the script convention. |
+| GET_PROP_FROM_OBJECT | Handler 0x22B680 checks the object and returns its handle on a prop match. | Require a matching prop and check IS_PROP_FIXED before moving it. |
+| IS_ACTOR_HORSE and GET_RIDER | The PC scripts use one argument and one result for each. | Check horse type and occupancy before mounting a replicated NPC. |
+| IS_ACTOR_DRUNK and SET_ACTOR_DRUNK | 172 reads and 31 writes agree with the SDK signatures. | Replicate the state and apply changes on transitions. |
+
+The kit's multiplayer examples include host decisions and per-script session
+messages. The existing Story Mode relay maintains its own entity ownership.
+Script examples alone do not establish an active native multiplayer session
+or a way to copy a complete physics pose.
