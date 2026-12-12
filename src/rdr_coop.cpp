@@ -76,7 +76,7 @@ constexpr UINT64 BonePosition = 0x30516389, CameraProbe = 0x720F2CA7;
 constexpr UINT64 BlipName = 0xDC249B12, Project = 0xBB3CDF72;
 constexpr UINT64 IsPaused = 0x57246C02, UnpauseGame = 0x0BF2CD82;
 constexpr UINT64 CutscenePlaying = 0xA61FA36B;
-constexpr UINT64 IsRiding = 0xA6BBE769, GetActorsHorse = 0x8DDE894F;
+constexpr UINT64 IsRiding = 0xA6BBE769, GetMount = 0xDD31EC4E;
 constexpr UINT64 ActorMountActor = 0xC28242F4, ActorDismountNow = 0x0666B436;
 constexpr UINT64 IsCrouching = 0xF6BF4242, IsWeaponDrawn = 0xAB5FB5AC, IsDead = 0x0D798FFE;
 constexpr UINT64 IsJumping = 0xDFF96719, IsOnGround = 0x709EC06C;
@@ -87,6 +87,7 @@ constexpr UINT64 IsRagdoll = 0x3918D335, Human = 0x882C84DC, SetAction = 0x5A795
 constexpr UINT64 PlayingAction = 0x7B19DEC6, ShootAt = 0x601C22E3;
 constexpr UINT64 Reticle = 0x8AE7281E, Ammo = 0x43DEDFAE, ActorAxis = 0x294A5549;
 constexpr UINT64 DrawnActor = 0x085A9CA6, OnScreen = 0x2B8C3258, GameTime = 0x5842B9D1;
+constexpr UINT64 SetControl = 0xD17AFCD8, Controllable = 0x9613C2D0;
 constexpr UINT64 UiActive = 0xB1FDB70D;
 constexpr UINT64 TaskCrouch = 0x616C803C, TaskDrawWeapon = 0xDB5F6B35;
 // Intent-driven locomotion: the replica runs the engine's own movement task,
@@ -121,7 +122,7 @@ constexpr UINT64 CreateProp = 0xE351587D;
 std::atomic_bool menuVisibleForInput{true};
 std::atomic_bool addressEditingForInput{};
 std::atomic_bool textInputForInput{};
-std::atomic_bool multiplayerForInput{};
+std::atomic_bool nativeMenuForInput{};
 std::array<std::atomic_bool, 256> consumedMenuKeys{};
 HHOOK menuKeyboardHook{};
 HHOOK menuMouseHook{};
@@ -264,6 +265,53 @@ bool stagger(Actor actor) {
     return true;
 }
 
+bool horseMatches(Actor horse, i16 model) {
+    return valid(horse) && !native<BOOL>(N::IsPlayer, horse) && !native<BOOL>(N::Human, horse) &&
+           native<int>(N::ActorEnum, horse) == model;
+}
+
+Actor riddenBy(Actor actor) {
+    return valid(actor) && native<BOOL>(N::IsRiding, actor) ? native<Actor>(N::GetMount, actor) : 0;
+}
+
+void killMount(Actor horse) {
+    if (!native<BOOL>(N::IsDead, horse)) {
+        setActorHealthPermille(horse, 0, true);
+        if (!native<BOOL>(N::IsDead, horse)) native<void>(N::KillActor, horse);
+    }
+}
+
+// Let RDR eject the rider first. Never interrupt a natural ragdoll or pull
+// the player off another horse if the old impact arrives late.
+struct Ejection {
+    Actor rider{}, mount{};
+    u64 at{};
+    bool dismounted{}, naturalFall{};
+    void advance(Actor actor, u64 now) {
+        if (!rider) return;
+        if (actor != rider || !valid(actor) || now > at + 1000 ||
+            native<BOOL>(N::IsDead, actor) || native<BOOL>(N::CutscenePlaying)) {
+            rider = 0;
+            return;
+        }
+        const Actor current = riddenBy(actor);
+        if (current && current != mount) { rider = 0; return; }
+        if (falling(actor)) {
+            naturalFall = true;
+            if (!current) rider = 0;
+            return;
+        }
+        if (now < at + 180) return;
+        if (current) {
+            if (!dismounted) native<void>(N::ActorDismountNow, actor);
+            dismounted = true;
+            return;
+        }
+        if (!naturalFall) stagger(actor);
+        rider = 0;
+    }
+};
+
 void observeShot(Actor actor, Entity source, ShotDetector& detector, u64 now, UdpSession& network) {
     const bool shooting = native<BOOL>(N::IsShooting, actor) != FALSE;
     if (!shooting) { detector.shooting = false; return; }
@@ -317,6 +365,19 @@ public:
         return true;
     }
     Actor mountActor() const { return mountActor_; }
+    void lost(Ride ride, u64 now) {
+        if (lostRide_ == ride) return;
+        lostRide_ = ride;
+        if (ride != currentRide_ || !horseMatches(mountActor_, mountModel_) ||
+            riddenBy(playerActor()) == mountActor_) return;
+        killMount(mountActor_);
+        ejection_ = {actor_, mountActor_, now};
+        falls_.replay(now);
+        busyUntil_ = now + 800;
+        retireAt_ = now + 5000;
+        attached_ = false;
+    }
+
     bool applyHealth(u16 health) {
         if (!actor_ || !valid(actor_) || native<BOOL>(N::IsPlayer, actor_)) return false;
         if (!setActorHealthPermille(actor_, health, false)) return false;
@@ -331,6 +392,8 @@ public:
         pendingModel_ = -1;
         retry_ = requestAt_ = 0;
         attachmentKnown_ = false;
+        lostRide_ = thrownRide_ = {};
+        ejection_ = {};
     }
 
     void update(u64 now, const RenderPose& pose, const RenderPose* mountPose,
@@ -415,18 +478,54 @@ public:
                 lastRemoteHealth_ = *health;
             }
         }
+        // Observe the horse before ragdoll, shooting and task early-outs.
+        ejection_.advance(actor_, now);
+        const Ride ride{state.mountId, pose.attachmentRevision};
+        if (ride.revision && !state.mountHealth) lost(ride, now);
+        if (currentRide_.id && currentRide_ != lostRide_ && horseMatches(mountActor_, mountModel_) &&
+            riddenBy(local) != mountActor_) {
+            const bool dead = native<BOOL>(N::IsDead, mountActor_) != FALSE;
+            const auto health = dead ? u16{0} : actorHealthPermille(mountActor_).value_or(mountHealth_);
+            if (health < mountHealth_ && network.queueEvent(EventKind::MountHit,
+                    static_cast<i16>(health), currentRide_.token(), currentRide_.id)) {
+                mountHealth_ = health;
+                mountHitUntil_ = now + 1000;
+                if (!health) {
+                    log(path, "Reported horse death, ride %u/%u", currentRide_.id, unsigned(currentRide_.revision));
+                    lost(currentRide_, now);
+                }
+            }
+            if (ride == currentRide_ && health && state.mountHealth != mountHealth_ &&
+                (state.mountHealth < mountHealth_ || now >= mountHitUntil_) &&
+                setActorHealthPermille(mountActor_, state.mountHealth, false))
+                mountHealth_ = state.mountHealth;
+        }
         const bool down = falling(actor_);
         const bool peerDown = (state.activity & Fallen) != 0;
         if (falls_.apply(peerDown, down, now) && stagger(actor_)) busyUntil_ = now + 650;
-        if (falls_.report(down, peerDown, now) && !native<BOOL>(N::IsDead, actor_))
-            network.queueEvent(EventKind::Knockdown);
+        if (falls_.report(down, peerDown, now) && !native<BOOL>(N::IsDead, actor_)) {
+            if (currentRide_.id && attached_) {
+                if (network.queueEvent(EventKind::RiderThrown, 0, currentRide_.token(), currentRide_.id))
+                    thrownRide_ = currentRide_;
+            } else network.queueEvent(EventKind::Knockdown);
+        }
         if (down || peerDown || now < busyUntil_) {
             moving_ = standing_ = hasTarget_ = false;
             return;
         }
         if (pose.attachmentRevision) {
-            if (!mountPose || mountPose->model < 0 ||
+            if (ride == lostRide_ || ride == thrownRide_ || !mountPose ||
+                mountPose->attachmentRevision != ride.revision || state.pose.attachmentRevision != ride.revision ||
+                mountPose->model != state.mountModel || mountPose->model < 0 ||
                 !updateMount(now, *mountPose, relayedMount, attachmentChanged, local, path)) return;
+            if (currentRide_ != ride) {
+                currentRide_ = ride;
+                mountHealth_ = state.mountHealth;
+                if (!native<BOOL>(N::IsDead, mountActor_))
+                    setActorHealthPermille(mountActor_, state.mountHealth, true);
+            }
+            if (native<BOOL>(N::IsDead, mountActor_)) return;
+            moving_ = hasTarget_ = standing_ = false;
             if (!attached_) {
                 native<void>(N::ActorMountActor, actor_, mountActor_);
                 attached_ = true;
@@ -439,7 +538,7 @@ public:
             updateWeapon(now, state.weapon, (state.pose.flags & GoldWeapon) != 0);
             return;
         }
-        if (attached_ || mountActor_) clearMount();
+        if (attached_ || (mountActor_ && (!ownsMount_ || now >= retireAt_))) clearMount();
         const u16 actions = state.activity & (DoorKick | HatIdle);
         if (actions && actions != lastActions_) {
             native<void>(N::SetAction, actor_, actions & DoorKick ? KickAction : HatAction);
@@ -459,10 +558,10 @@ public:
         const float errorDist = std::sqrt(errorSquared);
         // A task can stall against a fence or a different collision mesh.
         // Recover only after sustained divergence, never on a single late frame.
-        if (errorDist < 1.8f || (state.activity & (Airborne | Jumping))) stalledSince_ = 0;
-        else if (!stalledSince_ || errorDist < previousGap_ - 0.35f) {
+        if (errorDist < 1.8f || frozen || (state.activity & (Airborne | Jumping))) stalledSince_ = 0;
+        else if (!stalledSince_ || distanceSquared(actual, stallOrigin_) > 0.36f) {
             stalledSince_ = now;
-            previousGap_ = errorDist;
+            stallOrigin_ = actual;
         }
         if (now >= nextMotionLog_) {
             nextMotionLog_ = now + 5000;
@@ -486,42 +585,27 @@ public:
                 log(path, "replica extreme resync %.1f m", errorDist);
             }
         }
-        const auto drive = steer(snapped ? 0.f : dst.x - actual.x, snapped ? 0.f : dst.z - actual.z,
-                                 vx, vz, moving_, false, frozen);
-        const bool moves = drive.moving;
+        const auto course = stride_.plan(now, dst.x, dst.z, snapped ? 0.f : dst.x - actual.x,
+            snapped ? 0.f : dst.z - actual.z, vx, vz, moving_ && hasTarget_, false, frozen,
+            crouch, (state.activity & Sprinting) != 0);
+        const bool moves = course.gait != 0;
         if (moving_ && !moves) {
             native<void>(N::ClearTask, actor_);
             native<void>(N::ClearMoveType, actor_);
-            moving_ = standing_ = false;
-            hasTarget_ = false;
-            nextMove_ = now;
-        }
-        const float desiredSpeed = drive.speed;
-        const bool sprint = (state.activity & Sprinting) || desiredSpeed > 3.8f;
-        const int gait = crouch ? 1 : sprint ? 3 : desiredSpeed > 1.65f ? 2 : 1;
-        const Vector3 lead{dst.x + drive.x, dst.y, dst.z + drive.z};
-        const bool reissue = moves && (!moving_ || !hasTarget_ ||
-            (now >= nextMove_ && (gait != gait_ || distanceSquared(lead, moveTarget_) > 0.09f ||
-                                 now >= nextMove_ + 300)));
-        if (reissue) {
-            if (standing_) native<void>(N::ClearTask, actor_);
-            NativeVector destination(lead);
-            native<void>(N::MoveTo, actor_, destination.data(), gait);
-            lastSpeed_ = desiredSpeed;
-            native<void>(N::OverrideSpeed, actor_, lastSpeed_);
-            moveTarget_ = lead;
-            gait_ = gait;
-            hasTarget_ = true;
-            nextMove_ = now + 110;
             standing_ = false;
-        } else if (moves && std::abs(desiredSpeed - lastSpeed_) > 0.15f) {
-            lastSpeed_ = desiredSpeed;
-            native<void>(N::OverrideSpeed, actor_, lastSpeed_);
-        } else if (!moves && !standing_) {
+        }
+        if (course.issue) {
+            if (standing_) native<void>(N::ClearTask, actor_);
+            NativeVector destination({course.x, dst.y, course.z});
+            native<void>(N::MoveTo, actor_, destination.data(), course.gait);
+            standing_ = false;
+        }
+        if (course.adjust) native<void>(N::OverrideSpeed, actor_, course.speed);
+        if (!moves && !standing_) {
             native<void>(N::TaskStandStill, actor_, -1.f, 0, 0);
             standing_ = true;
         }
-        moving_ = moves;
+        moving_ = hasTarget_ = moves;
 
         const float headingThreshold = moves && !aims ? 12.f : 0.5f;
         if (!std::isfinite(lastHeading_) ||
@@ -563,16 +647,21 @@ public:
 
 private:
     void clearMount() {
-        if (attached_ && valid(actor_)) native<void>(N::ActorDismountNow, actor_);
+        if (attached_ && valid(actor_) && !native<BOOL>(N::IsPlayer, actor_))
+            native<void>(N::ActorDismountNow, actor_);
         attached_ = false;
-        if (ownsMount_ && valid(mountActor_) && !native<BOOL>(N::IsPlayer, mountActor_))
+        if (ownsMount_ && valid(mountActor_) && !native<BOOL>(N::IsPlayer, mountActor_) &&
+            riddenBy(playerActor()) != mountActor_)
             native<void>(N::DestroyActor, mountActor_);
         mountActor_ = 0;
+        currentRide_ = {};
+        retireAt_ = mountHitUntil_ = 0;
+        mountHealth_ = 1000;
         ownsMount_ = false;
         mountModel_ = pendingMountModel_ = -1;
         mountAttachmentRevision_ = 0;
         mountMoving_ = mountStanding_ = false;
-        mountRequestAt_ = mountRetry_ = nextMountMove_ = nextMountAttach_ = 0;
+        mountRequestAt_ = mountRetry_ = nextMountAttach_ = 0;
         mountHeading_ = NAN;
     }
 
@@ -584,15 +673,10 @@ private:
             return false;
         const float heading = 2.f * std::atan2(pose.rotation[1], pose.rotation[3]) / Rad;
         const bool validRelayed = valid(relayedMount) && relayedMount != local &&
-                                  relayedMount != actor_ && !native<BOOL>(N::IsPlayer, relayedMount);
-        if (validRelayed && mountActor_ != relayedMount) {
-            clearMount();
-            mountActor_ = relayedMount;
-            ownsMount_ = false;
-            mountModel_ = pose.model;
-            mountAttachmentRevision_ = pose.attachmentRevision;
-        }
-        if (attachmentChanged || mountModel_ != pose.model ||
+                                  relayedMount != actor_ && horseMatches(relayedMount, pose.model) &&
+                                  riddenBy(local) != relayedMount;
+        if (relayedMount && !validRelayed) return false;
+        if ((validRelayed && mountActor_ != relayedMount) || attachmentChanged || mountModel_ != pose.model ||
             (mountAttachmentRevision_ && mountAttachmentRevision_ != pose.attachmentRevision))
             clearMount();
         if (mountActor_ && (!valid(mountActor_) || mountActor_ == local ||
@@ -649,34 +733,33 @@ private:
                 mountStanding_ = true;
                 mountMoving_ = false;
                 mountHeading_ = NAN;
-                nextMountMove_ = now;
             }
         }
 
+        if (!horseMatches(mountActor_, pose.model) || riddenBy(local) == mountActor_) return false;
+        if (native<BOOL>(N::IsDead, mountActor_)) return true;
         const auto actual = position(mountActor_);
         if (!finite(actual)) return false;
         const float vx = pose.velocity[0], vz = pose.velocity[2];
         const bool snapped = distanceSquared(actual, dst) > 12.f * 12.f;
-        const auto drive = steer(snapped ? 0.f : dst.x - actual.x, snapped ? 0.f : dst.z - actual.z,
-                                 vx, vz, mountMoving_, true, false);
-        const bool moves = drive.moving;
         if (snapped) {
             native<void>(N::ClearTask, mountActor_);
             mountMoving_ = mountStanding_ = false;
-            nextMountMove_ = now;
             NativeVector destination(dst);
             native<void>(N::Teleport, mountActor_, destination.data(), FALSE, FALSE, FALSE);
         }
-        if (moves && (!mountMoving_ || now >= nextMountMove_)) {
+        const auto course = mountStride_.plan(now, dst.x, dst.z, snapped ? 0.f : dst.x - actual.x,
+            snapped ? 0.f : dst.z - actual.z, vx, vz, mountMoving_, true, false);
+        const bool moves = course.gait != 0;
+        if (course.issue) {
             if (mountStanding_) native<void>(N::ClearTask, mountActor_);
-            NativeVector destination({dst.x + drive.x, dst.y, dst.z + drive.z});
-            const float desired = drive.speed;
-            const int gait = desired > 4.5f ? 3 : desired > 2.0f ? 2 : 1;
-            native<void>(N::MoveTo, mountActor_, destination.data(), gait);
-            native<void>(N::OverrideSpeed, mountActor_, desired);
-            nextMountMove_ = now + 85;
+            NativeVector destination({course.x, dst.y, course.z});
+            native<void>(N::MoveTo, mountActor_, destination.data(), course.gait);
             mountStanding_ = false;
-        } else if (!moves && !mountStanding_) {
+        }
+        if (course.adjust) native<void>(N::OverrideSpeed, mountActor_, course.speed);
+        if (!moves && !mountStanding_) {
+            if (mountMoving_) native<void>(N::ClearTask, mountActor_);
             native<void>(N::TaskStandStill, mountActor_, -1.f, 0, 0);
             mountStanding_ = true;
         }
@@ -705,8 +788,7 @@ private:
         aiming_ = gold_ = moving_ = crouched_ = drawn_ = false;
         standing_ = false;
         hasTarget_ = false;
-        gait_ = 1;
-        moveTarget_ = {};
+        stride_ = {};
         nextAim_ = nextEquip_ = nextMove_ = nextPosture_ = nextDraw_ = 0;
         lastHeading_ = NAN;
         lastRemoteHealth_ = 1000;
@@ -823,20 +905,21 @@ private:
     i16 reported_{-1};  // last ped whose clamped variation was logged
     i16 weapon_{NoWeapon};
     bool alternate_{}, aiming_{}, gold_{}, moving_{}, standing_{}, crouched_{}, drawn_{};
-    // Intent replication: the task target last issued to the replica, and the
-    // gait it was issued with.
-    Vector3 moveTarget_{};
+    Stride stride_, mountStride_;
+    Vector3 stallOrigin_{};
     bool hasTarget_{};
-    int gait_{1};
-    float lastSpeed_{}, previousGap_{};
     u64 stalledSince_{};
     float lastHeading_{NAN};
     float mountHeading_{NAN};
     u64 requestAt_{}, retry_{}, nextAim_{}, nextEquip_{}, nextMove_{}, nextPosture_{}, nextDraw_{};
-    u64 mountRequestAt_{}, mountRetry_{}, nextMountMove_{}, nextMountAttach_{};
+    u64 mountRequestAt_{}, mountRetry_{}, nextMountAttach_{};
     u64 respawnAt_{}, nextDiag_{}, nextSnapLog_{}, nextMotionLog_{};
     u16 attachmentRevision_{};
     u16 mountAttachmentRevision_{};
+    Ride currentRide_, lostRide_, thrownRide_;
+    Ejection ejection_;
+    u16 mountHealth_{1000};
+    u64 mountHitUntil_{}, retireAt_{};
     bool attachmentKnown_{}, attached_{}, ownsMount_{}, mountMoving_{}, mountStanding_{};
     u16 lastRemoteHealth_{1000}, lastActions_{};
     FallMirror falls_;
@@ -995,6 +1078,21 @@ public:
         return true;
     }
 
+    Entity hostId(Actor horse) const {
+        if (!horse) return 0;
+        for (const auto& [id, npc] : replicas_)
+            if (npc.actor == horse) return id;
+        return 0;
+    }
+
+    Actor borrowedHorse(Entity id, i16 model, u64 now) const {
+        const auto it = published_.find(id);
+        if (it == published_.end() || it->second.human || it->second.model != model ||
+            now - it->second.at > 1500) return 0;
+        const auto actor = it->second.actor;
+        return horseMatches(actor, model) ? actor : 0;
+    }
+
     Actor actorFor(Entity id) const {
         if (!id) return 0;
         const auto found = replicas_.find(id);
@@ -1113,8 +1211,13 @@ public:
             ambientSuppressed_ = suppress;
         }
 
+        const Actor localHorse = riddenBy(local);
         for (auto it = replicas_.begin(); it != replicas_.end();) {
             auto& npc = it->second;
+            if (localHorse && npc.actor == localHorse) {
+                ++it; // Rider owns locomotion and damage until dismount.
+                continue;
+            }
             if (npc.membership.expired() || !npc.lastReceived || now < npc.lastReceived ||
                 now - npc.lastReceived > 1800) {
                 clearActor(npc);
@@ -1153,6 +1256,7 @@ private:
     };
 
     struct Source {
+        Actor actor{};
         u64 at{}, nextFall{};
         i16 model{-1};
         bool human{};
@@ -1170,6 +1274,12 @@ private:
         std::vector<std::pair<float, NpcSnapshot>> nearby;
         nearby.reserve(MaxNearbyNpcs);
         const auto guest = valid(remotePlayer) ? position(remotePlayer) : center;
+        // Keep the host roster entry alive while its movement is delegated.
+        if (remoteMount && network.remote() && network.remote()->hostMount) {
+            const auto entry = published_.find(network.remote()->hostMount);
+            if (entry != published_.end() && entry->second.actor == remoteMount &&
+                horseMatches(remoteMount, entry->second.model)) entry->second.at = now;
+        }
         std::erase_if(published_, [now](const auto& pair) { return now - pair.second.at > 1800; });
         for (int i = 0; i < count; ++i) {
             const Actor actor = handles[static_cast<std::size_t>(i)];
@@ -1214,6 +1324,7 @@ private:
             samples[i] = nearby[i].second;
             auto& source = published_[samples[i].id];
             if (source.model != samples[i].model) source = {};
+            source.actor = static_cast<Actor>(samples[i].id);
             source.model = samples[i].model;
             source.at = now;
             source.human = (samples[i].flags & NpcHuman) != 0;
@@ -1396,7 +1507,7 @@ private:
     }
 
     void clearActor(ReplicaNpc& npc) {
-        if (valid(npc.actor) && !native<BOOL>(N::IsPlayer, npc.actor))
+        if (valid(npc.actor) && !native<BOOL>(N::IsPlayer, npc.actor) && riddenBy(playerActor()) != npc.actor)
             native<void>(N::DestroyActor, npc.actor);
         npc.actor = 0;
         npc.equipped = NoWeapon;
@@ -1708,10 +1819,39 @@ struct LocalAttachment {
     Actor mount{};
     i16 model{NoMount};
     u16 revision{};
-    bool mounted{};
+    bool mounted{}, lost{};
+    Ride ride{};
+    u64 detachedAt{};
+    Ejection ejection;
+
+    void observe(Actor local, u64 now, UdpSession& network) {
+        ejection.advance(local, now);
+        if (!ride.id || lost || (!mounted && now > detachedAt + 650) ||
+            !horseMatches(mount, model)) return;
+        if (native<BOOL>(N::IsDead, mount) && network.queueEvent(EventKind::MountLost, 0,
+                ride.token(), ride.id)) {
+            lost = true;
+            if (mounted && !falling(local)) ejection = {local, mount, now};
+        }
+    }
+
+    void impact(const Event& event, Actor local, u64 now, UdpSession& network) {
+        if (lost || !ride.matches(event) || !local || native<BOOL>(N::CutscenePlaying) ||
+            !horseMatches(mount, model) || (!mounted && now > detachedAt + 650)) return;
+        const auto current = riddenBy(local);
+        if (current && current != mount) return;
+        if (event.kind == EventKind::RiderThrown) {
+            if (current && !ejection.rider) ejection = {local, mount, now};
+        } else if (event.first) {
+            setActorHealthPermille(mount, static_cast<u16>(event.first), true);
+        } else {
+            killMount(mount);
+            observe(local, now, network);
+        }
+    }
 };
 
-std::optional<Sample> capture(Actor actor, Mode mode, LocalAttachment& attachment) {
+std::optional<Sample> capture(Actor actor, Mode mode, LocalAttachment& attachment, u64 now) {
     if (!actor || !valid(actor)) return {};
     const auto entity = mode == Mode::Host ? 1u : 2u;
     const auto pose = capturePose(actor, entity);
@@ -1736,11 +1876,13 @@ std::optional<Sample> capture(Actor actor, Mode mode, LocalAttachment& attachmen
     if (planar > 3.8f) sample.activity |= Sprinting;
 
     if (native<BOOL>(N::IsRiding, actor)) {
-        const auto mount = native<Actor>(N::GetActorsHorse, actor);
+        const auto mount = native<Actor>(N::GetMount, actor);
         if (!valid(mount)) return {};
         const auto mountModel = static_cast<i16>(native<int>(N::ActorEnum, mount));
         if (!knownModel(mountModel)) return {};
         if (!attachment.mounted || attachment.mount != mount || attachment.model != mountModel) {
+            attachment.lost = false;
+            attachment.ejection = {};
             if (++attachment.revision == 0) ++attachment.revision;
         }
         attachment.mounted = true;
@@ -1751,13 +1893,14 @@ std::optional<Sample> capture(Actor actor, Mode mode, LocalAttachment& attachmen
         sample.activity |= Mounted;
         sample.mountModel = mountModel;
         sample.mountId = static_cast<Entity>(mount);
+        sample.mountHealth = native<BOOL>(N::IsDead, mount) ? 0 : actorHealthPermille(mount).value_or(1000);
+        attachment.ride = {sample.mountId, attachment.revision};
         sample.pose.attachmentRevision = attachment.revision;
         sample.mountPose = *mountPose;
         sample.mountPose.attachmentRevision = attachment.revision;
     } else {
+        if (attachment.mounted) attachment.detachedAt = now;
         attachment.mounted = false;
-        attachment.mount = 0;
-        attachment.model = NoMount;
     }
     const auto weapon = native<int>(N::WeaponInHand, actor);
     if (weapon >= 0 && weapon <= 37 && knownWeapon(static_cast<i16>(weapon))) {
@@ -1852,13 +1995,25 @@ public:
         const Actor local = playerActor();
         const bool cutscene = local && native<BOOL>(N::CutscenePlaying);
         bool paused = native<BOOL>(N::IsPaused) != FALSE;
-        // Raw game input can bypass the menu hook. Resume only live gameplay.
-        if (paused && network_.connected() && local && !cutscene &&
-            (native<BOOL>(N::UiActive, "nPauseMenu") || native<BOOL>(N::UiActive, "PauseScene"))) {
+        // Esc belongs to RDR. Track actual scene lifetime, including controller
+        // navigation and submenus, independently of the simulation pause bit.
+        const bool menu = local && (native<BOOL>(N::UiActive, "nPauseMenu") ||
+            native<BOOL>(N::UiActive, "PauseScene") || native<BOOL>(N::UiActive, "PauseMenuScene"));
+        const bool playable = local && !cutscene && !native<BOOL>(N::UiActive, "LoadingScreen") &&
+                              !native<BOOL>(N::IsDead, local);
+        const bool liveMenu = network_.connected() && playable && menu;
+        if (liveMenu && paused) {
             native<void>(N::UnpauseGame);
             paused = native<BOOL>(N::IsPaused) != FALSE;
         }
-        const bool canPlay = local && !cutscene && !paused;
+        const auto action = menuControl_.update(playable ? local : 0, liveMenu,
+            playable && (liveMenu || menuControl_.owner) && native<BOOL>(N::Controllable, 0));
+        if (action != ControlAction::None)
+            native<void>(N::SetControl, 0, BOOL(action == ControlAction::Restore), 0, FALSE);
+        if (menu != nativeMenuForInput.exchange(menu, std::memory_order_relaxed))
+            log(log_, "Native menu %d, simulation paused %d, control owner %d", menu, paused, menuControl_.owner);
+        const bool simulate = local && !cutscene && !paused;
+        const bool canPlay = simulate && !menu;
         const auto previous = active_;
         if (local) {
             active_ = characterOf(local);
@@ -1876,6 +2031,7 @@ public:
         }
         if (local != lastLocal_ || active_ != previous) {
             if (local != lastLocal_) {
+                attachment_ = LocalAttachment{0, NoMount, attachment_.revision};
                 doors_.reset();
                 npcs_.reset();
                 props_.reset();
@@ -1887,12 +2043,19 @@ public:
                 feedback_.clear();
             }
         }
-        for (auto key : keys) handleKey(key, local, canPlay, now);
+        if (!menu) {
+            for (auto key : keys) handleKey(key, local, canPlay, now);
+        }
         if (canPlay) applySelection(local, now);
 
         syncHealth(local, now);
-        network_.poll(now, local && !cutscene && network_.mode() != Mode::Offline
-            ? capture(local, network_.mode(), attachment_) : std::nullopt);
+        if (local && !cutscene && network_.remote()) attachment_.observe(local, now, network_);
+        auto sample = local && !cutscene && network_.mode() != Mode::Offline
+            ? capture(local, network_.mode(), attachment_, now) : std::nullopt;
+        if (sample && sample->mountId && !network_.worldAuthority())
+            sample->hostMount = npcs_.hostId(attachment_.mount);
+        if (menu && sample) sample->pose.flags &= static_cast<u16>(~Aiming);
+        network_.poll(now, sample);
         ingest();
         if (doorSyncEnabled_) {
             doors_.apply(now, network_);
@@ -1909,16 +2072,15 @@ public:
         applyPendingDamage(local);
         publishWorld(now);
         applyWorld(now);
-        if (canPlay) {
-            render(local, now);
+        if (simulate) {
+            render(local, now, !menu);
             replayShots(now);
         }
-        if (hud_) overlay(local, now);
-        renderChat(now);
+        if (hud_ && !menu) overlay(local, now);
+        if (!menu) renderChat(now);
         menuVisibleForInput.store(hud_, std::memory_order_relaxed);
         addressEditingForInput.store(addressDraft_.has_value(), std::memory_order_relaxed);
         textInputForInput.store(chatOpen_ || nameDraft_.has_value(), std::memory_order_relaxed);
-        multiplayerForInput.store(network_.mode() != Mode::Offline, std::memory_order_relaxed);
     }
 
 private:
@@ -2153,6 +2315,7 @@ private:
     }
 
     void resetReactions() {
+        attachment_.ejection = {};
         pendingShots_.clear();
         shots_ = {};
         nextFall_ = 0;
@@ -2174,6 +2337,16 @@ private:
 
     void handleEvent(const Event& event, Actor local, u64 now) {
         switch (event.kind) {
+            case EventKind::MountHit:
+            case EventKind::RiderThrown:
+                log(log_, "Ride event %u for %u/%u, health %d, matches %d", unsigned(event.kind),
+                    event.source, unsigned(static_cast<u16>(event.second)), int(event.first),
+                    attachment_.ride.matches(event));
+                attachment_.impact(event, local, now, network_);
+                break;
+            case EventKind::MountLost:
+                replica_.lost({event.source, static_cast<u16>(event.second)}, now);
+                break;
             case EventKind::Knockdown:
                 if (now >= nextFall_ && local && !native<BOOL>(N::CutscenePlaying)) {
                     nextFall_ = now + 1600;
@@ -2306,17 +2479,19 @@ private:
             const auto body = previous ? reconcileMotion(sample.pose, previous->pose,
                 sample.tick - previous->tick) : sample.pose;
             if (history_.push(sample.tick, body)) {
-                timeline_.push(sample);
                 serial_ = sample.tick;
                 if (sample.activity & Mounted)
-                    mountHistory_.push(sample.tick, sample.mountPose, sample.mountModel);
+                    mountHistory_.push(sample.tick, previous && previous->mountId == sample.mountId
+                        ? reconcileMotion(sample.mountPose, previous->mountPose, sample.tick - previous->tick)
+                        : sample.mountPose, sample.mountModel);
                 else
                     mountHistory_.clear();
+                timeline_.push(sample);
             }
         }
     }
 
-    void render(Actor local, u64 now) {
+    void render(Actor local, u64 now, bool showTag) {
         const auto& state = network_.remote();
         if (!state || !serial_ || now - network_.receivedAt() > 900) {
             if (replica_.actor()) replica_.reset();
@@ -2348,8 +2523,14 @@ private:
         }
         if (pose->attachmentRevision) renderedState.activity |= Mounted;
         else renderedState.activity &= static_cast<u16>(~Mounted);
-        const Actor relayedMount = renderedState.mountId
-            ? npcs_.actorFor(renderedState.mountId) : 0;
+        Actor relayedMount{};
+        if (renderedState.mountId) {
+            if (!network_.worldAuthority()) relayedMount = npcs_.actorFor(renderedState.mountId);
+            else if (renderedState.hostMount) {
+                relayedMount = npcs_.borrowedHorse(renderedState.hostMount, renderedState.mountModel, now);
+                if (!relayedMount) return; // A stale roster ID cannot authorize a new actor.
+            }
+        }
         if (remoteHealth_ && !*remoteHealth_) {
             if (replica_.actor() && !valid(replica_.actor())) replica_.reset();
             return;
@@ -2360,7 +2541,7 @@ private:
         if (replica_.actor() && remoteHealth_ &&
             (remoteHealthPending_ || previousActor != replica_.actor()))
             remoteHealthPending_ = !replica_.applyHealth(*remoteHealth_);
-        if (!hud_ && now - network_.receivedAt() < 350)
+        if (showTag && !hud_ && now - network_.receivedAt() < 350)
             nameTag(replica_.actor(), local, tag);
     }
 
@@ -2466,6 +2647,7 @@ private:
     NpcSynchronizer npcs_;
     PropSynchronizer props_;
     LocalAttachment attachment_;
+    MenuControl menuControl_;
     std::optional<u32> serial_;
     Actor lastLocal_{};
     u64 requestedAt_{};
@@ -2495,7 +2677,7 @@ bool menuOwnsKey(DWORD key) {
     if (key == VK_F9 || key == VK_F11 || key == VK_F12) return true;
     const bool menuVisible = menuVisibleForInput.load(std::memory_order_relaxed);
     if (key == VK_OEM_2 && !menuVisible) return true;
-    if (key == VK_ESCAPE) return menuVisible || multiplayerForInput.load(std::memory_order_relaxed);
+    if (key == VK_ESCAPE) return menuVisible;
     if (!menuVisible) return false;
     if (key == VK_UP || key == VK_DOWN || key == VK_TAB || key == VK_RETURN) return true;
     if (!addressEditingForInput.load(std::memory_order_relaxed)) return false;
@@ -2520,7 +2702,7 @@ LRESULT CALLBACK menuKeyboardProc(int code, WPARAM key, LPARAM details) {
     const bool keyUp = (flags & (ULONG_PTR{1} << 31)) != 0;
     if (keyUp) {
         if (consumedMenuKeys[keyCode].exchange(false, std::memory_order_relaxed)) return 1;
-    } else if (!(flags & (ULONG_PTR{1} << 29))) {
+    } else if (!nativeMenuForInput.load(std::memory_order_relaxed) && !(flags & (ULONG_PTR{1} << 29))) {
         const auto virtualKey = static_cast<DWORD>(key);
         const bool menuVisible = menuVisibleForInput.load(std::memory_order_relaxed);
         const bool textInput = textInputForInput.load(std::memory_order_relaxed);
@@ -2538,7 +2720,8 @@ LRESULT CALLBACK menuKeyboardProc(int code, WPARAM key, LPARAM details) {
 }
 
 LRESULT CALLBACK menuMouseProc(int code, WPARAM message, LPARAM details) {
-    if (code == HC_ACTION && menuVisibleForInput.load(std::memory_order_relaxed)) return 1;
+    if (code == HC_ACTION && !nativeMenuForInput.load(std::memory_order_relaxed) &&
+        menuVisibleForInput.load(std::memory_order_relaxed)) return 1;
     return CallNextHookEx(nullptr, code, message, details);
 }
 

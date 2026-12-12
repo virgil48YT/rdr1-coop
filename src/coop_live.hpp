@@ -12,6 +12,7 @@ inline constexpr u16 Port = 27015;
 inline constexpr u64 ConnectTimeoutMs = 8000;
 inline constexpr u32 TargetBuild = 49788435;
 inline constexpr u32 Magic = 0x31434452;
+// v10 adds mount health and ride-scoped impacts.
 // v9 carries timed reactions, shot targets and NPC activity.
 // v8 adds a relay stream generation to the common header.
 // v7 adds moved-prop state to v6 NPC snapshots.
@@ -19,7 +20,7 @@ inline constexpr u32 Magic = 0x31434452;
 // v5 adds reliable door-state deltas to v4 mount and host-world sync.
 // v4 adds mount state and host World messages to v3 state batches.
 // v3 adds challenge-bound heartbeats and reliable health/damage events to v2.
-inline constexpr u16 Version = 9;
+inline constexpr u16 Version = 10;
 inline constexpr std::size_t LiveHeaderBytes = 35;
 inline constexpr u8 SnapshotsPerPacket = 3;
 inline constexpr u8 NpcsPerPacket = 8;
@@ -76,14 +77,15 @@ inline constexpr u8 NpcDead = 1, NpcCrouched = 2, NpcDrawn = 4, NpcFallen = 8,
 inline constexpr u8 NpcFlags = NpcDead | NpcCrouched | NpcDrawn | NpcFallen | NpcReloading | NpcHuman;
 
 enum class EventKind : u8 {
-    ShotFired = 1, Died = 2, Reloaded = 3, Whistled = 4, Health = 5, Damage = 6, Knockdown = 7
+    ShotFired = 1, Died = 2, Reloaded = 3, Whistled = 4, Health = 5, Damage = 6, Knockdown = 7,
+    MountHit = 8, MountLost = 9, RiderThrown = 10
 };
 struct Event {
     u32 id{};
     EventKind kind{};
     i16 first{NoWeapon}, second{};
     u32 tick{};
-    Entity source{}; // zero for the sender's player, otherwise a host NPC
+    Entity source{}; // shot origin or rider-scoped mount ID, never a local handle
     Vec target{};
     bool operator==(const Event&) const = default;
 };
@@ -91,14 +93,32 @@ struct Event {
 inline bool knownWeapon(i16 value) {
     return value >= NoWeapon && value <= 37 && !(value >= 26 && value <= 28);
 }
+inline bool rideEvent(EventKind kind) {
+    return kind == EventKind::MountHit || kind == EventKind::MountLost ||
+           kind == EventKind::RiderThrown;
+}
+
+struct Ride {
+    Entity id{};
+    u16 revision{};
+    bool operator==(const Ride&) const = default;
+    bool matches(const Event& e) const {
+        return id && revision && id == e.source && revision == static_cast<u16>(e.second);
+    }
+    i16 token() const { return std::bit_cast<i16>(revision); }
+};
+
 inline bool validEvent(const Event& event) {
-    if (!event.id || event.kind < EventKind::ShotFired || event.kind > EventKind::Knockdown)
+    if (!event.id || event.kind < EventKind::ShotFired || event.kind > EventKind::RiderThrown)
         return false;
     if (event.kind == EventKind::ShotFired) {
         for (auto v : event.target)
             if (!std::isfinite(v) || std::abs(v) > 1048600.f) return false;
         return event.first >= 0 && knownWeapon(event.first) && !event.second;
     }
+    if (rideEvent(event.kind))
+        return event.source && event.second && event.target == Vec{} && event.first >= 0 &&
+               event.first <= (event.kind == EventKind::MountHit ? 1000 : 0);
     if (event.source || event.target != Vec{}) return false;
     if (event.kind == EventKind::Knockdown) return !event.first && !event.second;
     if (event.kind == EventKind::Health || event.kind == EventKind::Damage)
@@ -115,6 +135,8 @@ struct Sample {
     i16 weapon{NoWeapon};
     i16 mountModel{NoMount};
     Entity mountId{};
+    Entity hostMount{}; // guest riding a horse from the host roster
+    u16 mountHealth{1000};
     Pose mountPose{};
 };
 struct ReceivedSample {
@@ -254,7 +276,7 @@ inline const char* characterLabel(i16 model, i16 variation) {
 }
 
 inline constexpr std::size_t StampedSampleBytes =
-    4 + 2 + 2 + 2 + 2 + PoseBytes + 2 + 4 + PoseBytes;
+    4 + 2 + 2 + 2 + 2 + PoseBytes + 2 + 4 + 4 + 2 + PoseBytes;
 
 static_assert(LiveHeaderBytes + 1 + SnapshotsPerPacket * StampedSampleBytes + AckBytes <= 512);
 
@@ -284,10 +306,12 @@ inline std::optional<Datagram> encode(const MessageData& data) {
                 (sample.activity & ~LiveActivity) || !knownWeapon(sample.weapon) ||
                 sample.pose.parent || (sample.pose.flags & ~LivePoseFlags) ||
                 (mounted != (sample.pose.attachmentRevision != 0)) ||
-                (mounted && (!knownModel(sample.mountModel) || sample.mountPose.parent ||
+                (mounted && (!sample.mountId || sample.mountHealth > 1000 || !knownModel(sample.mountModel) ||
+                    sample.mountPose.parent ||
                     sample.mountPose.id != sample.pose.id ||
                     sample.mountPose.attachmentRevision != sample.pose.attachmentRevision)) ||
-                (!mounted && sample.mountModel != NoMount) ||
+                (!mounted && (sample.mountModel != NoMount || sample.mountId ||
+                        sample.hostMount || sample.mountHealth != 1000)) ||
                 (i && !newer(sample.tick, data.samples[i - 1].tick))) return {};
             const auto snapshot = encodeSnapshot(0, sample.pose.id, {&sample.pose, 1});
             if (!snapshot) return {};
@@ -301,7 +325,9 @@ inline std::optional<Datagram> encode(const MessageData& data) {
             writer.put(static_cast<u16>(sample.weapon), 2);
             for (auto byte : snapshot->view().subspan(HeaderBytes + 1)) writer.put(byte, 1);
             writer.put(static_cast<u16>(mounted ? sample.mountModel : NoMount), 2);
-            writer.put(mounted ? sample.mountId : 0u, 4);
+            writer.put(sample.mountId, 4);
+            writer.put(sample.hostMount, 4);
+            writer.put(sample.mountHealth, 2);
             for (auto byte : mountSnapshot->view().subspan(HeaderBytes + 1)) writer.put(byte, 1);
         }
         writer.put(data.ackEvent, 4);
@@ -317,6 +343,7 @@ inline std::optional<Datagram> encode(const MessageData& data) {
         writer.put(static_cast<u16>(data.event.first), 2);
         writer.put(static_cast<u16>(data.event.second), 2);
         writer.put(data.event.tick, 4);
+        if (rideEvent(data.event.kind)) writer.put(data.event.source, 4);
         if (data.event.kind == EventKind::ShotFired) {
             writer.put(data.event.source, 4);
             for (float v : data.event.target) writer.put(std::bit_cast<u32>(v), 4);
@@ -455,14 +482,17 @@ inline std::optional<MessageData> decode(std::span<const u8> bytes) {
                     (mounted != (sample.pose.attachmentRevision != 0))) return {};
                 sample.mountModel = reader.scalar<i16>();
                 sample.mountId = reader.scalar<u32>();
+                sample.hostMount = reader.scalar<u32>();
+                sample.mountHealth = reader.scalar<u16>();
                 for (std::size_t b = 0; b < PoseBytes; ++b) payload[b + 1] = reader.bytes[b];
                 reader.bytes = reader.bytes.subspan(PoseBytes);
                 if (!decodeSnapshot(Reader{payload}, {&sample.mountPose, 1}) ||
                     sample.mountPose.parent ||
-                    (mounted && (!knownModel(sample.mountModel) ||
+                    (mounted && (!sample.mountId || sample.mountHealth > 1000 || !knownModel(sample.mountModel) ||
                         sample.mountPose.id != sample.pose.id ||
                         sample.mountPose.attachmentRevision != sample.pose.attachmentRevision)) ||
-                    (!mounted && sample.mountModel != NoMount)) return {};
+                    (!mounted && (sample.mountModel != NoMount || sample.mountId ||
+                        sample.hostMount || sample.mountHealth != 1000))) return {};
                 if (i && sample.pose.id != data.samples[0].pose.id) return {};
                 if (i && !newer(sample.tick, data.samples[i - 1].tick)) return {};
                 data.samples[i] = sample;
@@ -573,7 +603,10 @@ inline std::optional<MessageData> decode(std::span<const u8> bytes) {
             data.event.first = static_cast<i16>(reader.get(2));
             data.event.second = static_cast<i16>(reader.get(2));
             data.event.tick = reader.scalar<u32>();
-            if (data.event.kind == EventKind::ShotFired) {
+            if (rideEvent(data.event.kind)) {
+                if (reader.bytes.size() != 4) return {};
+                data.event.source = reader.scalar<u32>();
+            } else if (data.event.kind == EventKind::ShotFired) {
                 if (reader.bytes.size() != 16) return {};
                 data.event.source = reader.scalar<u32>();
                 for (auto& v : data.event.target) v = reader.scalar<float>();

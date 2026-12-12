@@ -52,6 +52,9 @@ bool motionHistoryTest() {
     mounted.activity = Mounted;
     mounted.pose.attachmentRevision = 4;
     mounted.mountModel = 511;
+    mounted.mountId = 431;
+    mounted.mountHealth = 715;
+    mounted.hostMount = 222;
     mounted.mountPose = mounted.pose;
     if (!quantizePosition({2.f, 0.f, 0.f}, mounted.mountPose.cell,
                           mounted.mountPose.positionCm)) return false;
@@ -66,10 +69,19 @@ bool motionHistoryTest() {
     const auto decoded = packet ? decode(packet->view()) : std::nullopt;
     if (!decoded || !(decoded->samples[0].activity & Mounted) ||
         decoded->samples[0].mountModel != mounted.mountModel ||
+        decoded->samples[0].mountId != 431 || decoded->samples[0].hostMount != 222 ||
+        decoded->samples[0].mountHealth != 715 ||
         decoded->samples[0].mountPose.positionCm != mounted.mountPose.positionCm ||
         decoded->samples[0].pose.attachmentRevision != mounted.pose.attachmentRevision)
         return false;
 
+    state.samples[0].mountHealth = 1001;
+    if (encode(state)) return false;
+    state.samples[0].mountHealth = 0;
+    if (!encode(state)) return false;
+    state.samples[0].mountId = 0;
+    if (encode(state)) return false;
+    state.samples[0] = mounted;
     state.samples[0].mountModel = NoMount;
     if (encode(state)) return false;
 

@@ -100,6 +100,59 @@ void motionCurve() {
     check(poses.sample(10u, 0.5f, 0.034f)->position[0] > 0.06f, "velocity-aware turn");
 }
 
+void gameplayTransitions() {
+    MenuControl menu;
+    check(menu.update(1, false, true) == ControlAction::None, "gameplay untouched");
+    check(menu.update(1, true, true) == ControlAction::Block &&
+          menu.update(1, true, false) == ControlAction::None &&
+          menu.update(1, true, true) == ControlAction::Block, "menu retains control");
+    check(menu.update(1, false, false) == ControlAction::Restore &&
+          menu.update(1, false, true) == ControlAction::None, "restore once");
+    check(menu.update(1, true, false) == ControlAction::None &&
+          menu.update(1, false, false) == ControlAction::None, "respect existing control lock");
+    menu.update(1, true, true);
+    check(menu.update(0, false, false) == ControlAction::None &&
+          menu.update(2, false, false) == ControlAction::None, "no restore during load");
+
+    for (int fps : {30, 60, 144}) for (bool horse : {false, true}) {
+        Stride path;
+        const float speed = horse ? 9.f : 5.f;
+        int tasks = 0;
+        for (int i = 0; i < fps * 5; ++i) {
+            const auto time = static_cast<u64>(i * 1000 / fps);
+            const float x = speed * float(time) / 1000.f;
+            const auto course = path.plan(time, x, 0, 0, 0, speed, i % 2 ? 0.06f : -0.06f,
+                                          i > 0, horse, false);
+            if (course.issue) {
+                ++tasks;
+                check(course.x > x + 2.f, "stride clears arrival radius");
+            }
+            check(course.gait == 3 && std::abs(course.speed - speed) < 0.01f, "stable pace");
+        }
+        check(tasks >= 9 && tasks <= 13, "bounded straight-line task restarts over five seconds");
+        const auto turn = path.plan(5000, 0, 0, 0, 0, -speed, 0, true, horse, false);
+        check(turn.issue && turn.x < 0, "immediate reversal");
+        check(!path.plan(5010, 0, 0, 0, 0, 0, 0, true, horse, false).gait, "stop at rest");
+    }
+
+    const Ride ride{700, 65535};
+    MessageData data{Message::Event, 1, 2};
+    for (auto kind : {EventKind::MountHit, EventKind::MountLost, EventKind::RiderThrown}) {
+        data.event = {1, kind, 0, ride.token(), 31, ride.id};
+        const auto packet = encode(data);
+        check(packet && decode(packet->view()) && decode(packet->view())->event == data.event,
+              "ride impact round trip");
+        check(!decode(packet->view().first(packet->size - 1)), "short impact");
+        check(ride.matches(data.event) && !Ride{700, 1}.matches(data.event) &&
+              !Ride{701, 65535}.matches(data.event), "reject late hit after horse change or remount");
+        data.event.first = 1001;
+        check(!encode(data), "invalid horse health");
+        data.event.first = 0;
+        data.event.second = 0;
+        check(!encode(data), "missing ride revision");
+    }
+}
+
 void replication() {
     check(reservedActor(12, 11, 12, 13) && reservedActor(13, 11, 12, 13) &&
           reservedActor(11, 11, 12, 13) && !reservedActor(14, 11, 12, 13), "NPC echo filter");
@@ -287,6 +340,7 @@ int main(int argc, char** argv) try {
     reactions();
     shotLoss();
     motionCurve();
+    gameplayTransitions();
     replication();
     delivery();
     playback();

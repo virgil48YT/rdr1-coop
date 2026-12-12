@@ -111,6 +111,8 @@ int main() {
     mountSample.pose.attachmentRevision = 1;
     mountSample.activity = coop::live::Mounted;
     mountSample.mountModel = 511;
+    mountSample.mountId = 431;
+    mountSample.mountHealth = 715;
     mountSample.mountPose = second;
     mountSample.mountPose.attachmentRevision = 1;
     const auto mountPacket = coop::live::encode(mountState);

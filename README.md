@@ -5,7 +5,7 @@ Two-player co-op for **Red Dead Redemption 1 PC, build `1.0.42.49788435`**, buil
 Play Story Mode with a friend on a LAN or private VPN. Each PC runs its own
 save and renders the other player. Mission progress stays local.
 
-**Protocol v9 requires matching builds of both plugins and the relay.** Upgrade all
+**Protocol v10 requires matching builds of both plugins and the relay.** Upgrade all
 three together. Older builds will time out. Back up your saves before testing.
 
 ## Quick start
@@ -17,21 +17,22 @@ three together. Older builds will time out. Back up your saves before testing.
 4. Use **F9** to edit your name and **/** for chat. To test alone, start
    `RDRCoopServer.exe --solo 127.0.0.1` instead and join `127.0.0.1`.
 
-## What v9 synchronizes
+## What v10 synchronizes
 
 **F9** opens and closes the panel. **Esc** dismisses the panel, chat or editor.
-During co-op, pressing Esc with nothing open leaves you in gameplay. Disconnect
-and close the panel to use the normal Story Mode pause menu. The mod does not
-toggle the game's player-control flag.
+With those closed, Esc opens the Story Mode menu. While connected, the plugin
+requests that simulation continue during the native menu. It blocks gameplay
+controls while the menu is visible and releases its own lock on exit.
+You can still take damage in the menu. Offline pause behavior is unchanged.
 
 The first player to join the relay controls the nearby world. Both plugins and
-the relay must run v9. Check the version on the F9 panel. Older packets are
+the relay must run v10. Check the version on the F9 panel. Older packets are
 discarded, so mixed versions can look like a connection timeout.
 
 | Feature | Behavior |
 |---|---|
-| Players | Each PC publishes its player every 34 ms. The receiver interpolates position, facing and aim, checks velocity against position changes, and drives the game's movement tasks. |
-| Mounts | Rider attachment, model and pose travel together. The guest reuses a streamed host horse when possible. |
+| Players | Each PC publishes its player every 34 ms. The receiver interpolates position, facing and aim, checks velocity against position changes, and adjusts speed separately from navigation. Straight runs reuse the existing task until the destination gets close. Turns and stops can interrupt it. |
+| Mounts | The rider sends current horse identity, health, pose and a new revision for each ride. Either side can report damage or a fall. The rider checks the ride ID before applying it. A guest riding a streamed host horse sends its roster ID so the host can reuse it. |
 | Names | The tag uses the animated head bone, recent screen visibility and a camera obstruction check. The map blip remains available if a tag is hidden. |
 | Actions | Crouch, sprint, draw, holster and selected action nodes are replayed. Reload state suppresses conflicting tasks. |
 | Falls | Either client can report an observed fall. The other side requests a stagger-and-fall action on eligible living, unmounted humans. A cooldown prevents bouncing the same reaction back. |
@@ -64,6 +65,10 @@ The receiver drops stale shots and skips unresolved ordered gaps after
 720 ms or when a 64-message queue fills.
 
 ## Limits
+
+The plugin gives the engine time to eject a rider after a horse dies. If it
+doesn't, the plugin requests a dismount and a stagger. Menu behavior depends
+on ScriptHook continuing to call the plugin during the active pause scene.
 
 This is experimental free roam. Both games run local scripts, navigation,
 collision, animation and physics. The same task can produce different foot
@@ -135,7 +140,7 @@ Controls:
 | `F12` | cycle your character |
 | `Up` / `Down` / `Tab` | move the selection |
 | `Enter` | edit IP / join / use selection |
-| `Esc` | dismiss all co-op panels and editors |
+| `Esc` | close co-op UI or use the native menu when co-op UI is closed |
 
 Logs go to `<game>/RDRCoop.log`. During on-foot replication the plugin records
 position error, vertical error, speed and actor visibility every five seconds.
@@ -152,12 +157,18 @@ Props=1
 
 ## Two-PC check
 
-1. Join with matching v9 builds. Verify that only one partner and one friend blip appear.
+1. Join with matching v10 builds. Verify that only one partner and one friend blip appear.
 2. Run, turn and stop beside a landmark. Compare the final position and the playback error in the log.
-3. Press Esc repeatedly with the panel closed, then while editing a name. Test movement after each press.
+3. Open the native menu beside a moving partner. Check that the partner keeps moving,
+   the menu takes input and the local character stays under menu control. Close the
+   menu and verify walking and aiming. Repeat with the map and controller. Check
+   the native menu entries in RDRCoop.log if movement stays locked.
 4. Move behind a building and crouch. The tag should disappear when obstructed and follow the head when visible.
 5. Check falls in both directions. Look for one reaction and a clean return to movement.
-6. Reconnect in a populated area. Check that the host list converges, including after leaving the area.
+6. Test partial horse damage and a fatal hit with each player as rider. Check for
+   one horse, a fall on both PCs and no remount. Repeat with a borrowed host horse
+   and verify a quick switch to a different horse rejects late hits.
+7. Reconnect in a populated area. Check that the host list converges, including after leaving the area.
 
 ## Layout
 

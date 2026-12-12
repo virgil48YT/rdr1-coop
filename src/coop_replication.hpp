@@ -127,6 +127,81 @@ inline Steering steer(float dx, float dz, float vx, float vz, bool moving,
     return {vx * lead, vz * lead, std::clamp(speed + correction, 0.35f, cap), true};
 }
 
+// Separate navigation from speed control. Keep the existing stride until
+// the course changes or the actor approaches the end of its path.
+struct Course {
+    float x{}, z{}, speed{};
+    int gait{};
+    bool issue{}, adjust{};
+};
+
+class Stride {
+    float vx_{}, vz_{}, speed_{}, applied_{}, x_{}, z_{};
+    u64 frame_{}, issued_{};
+    int gait_{};
+    bool travelling_{};
+public:
+    Course plan(u64 now, float x, float z, float dx, float dz, float vx, float vz,
+                bool active, bool horse, bool frozen, bool crouch = false, bool sprint = false) {
+        const bool start = !active || !gait_ || now - frame_ > 200;
+        const float dt = static_cast<float>(now - frame_);
+        frame_ = now;
+        const bool reverse = vx * vx_ + vz * vz_ < 0.f;
+        const bool stop = std::hypot(vx, vz) < 0.14f;
+        const float blend = start || reverse || stop ? 1.f : -std::expm1(-dt / 48.f);
+        vx_ = std::lerp(vx_, vx, blend);
+        vz_ = std::lerp(vz_, vz, blend);
+        const auto drive = steer(dx, dz, vx_, vz_, active, horse, frozen);
+        if (!drive.moving) {
+            gait_ = 0;
+            return {};
+        }
+        const float pace = std::hypot(vx_, vz_);
+        const bool travel = pace > (active ? 0.14f : 0.26f);
+        const bool changed = start || reverse || travel != travelling_;
+        speed_ = std::lerp(speed_, drive.speed, changed ? 1.f : -std::expm1(-dt / 65.f));
+        const float run = (horse ? 2.f : 1.65f) + (gait_ >= 2 ? -0.18f : 0.12f);
+        const float fast = (horse ? 4.5f : 3.8f) + (gait_ == 3 ? -0.35f : 0.15f);
+        const int gait = crouch ? 1 : (sprint || speed_ > fast) ? 3 : speed_ > run ? 2 : 1;
+        const float horizon = travel ? std::max(horse ? 0.80f : 0.68f,
+                                                (horse ? 2.8f : 1.8f) / pace) : 0.f;
+        const float tx = x + vx_ * horizon, tz = z + vz_ * horizon;
+        const float rx = x_ - x, rz = z_ - z;
+        const bool turning = travel && std::abs(rx * vz_ - rz * vx_) > pace * (horse ? 0.48f : 0.24f);
+        const bool renew = travel ? rx * vx_ + rz * vz_ < 0.28f * pace * pace
+                                  : std::hypot(rx, rz) > 0.22f;
+        const auto age = now - issued_;
+        const bool issue = changed || (age >= 65 && (gait != gait_ || turning || renew || age >= 900));
+        const bool adjust = issue || std::abs(speed_ - applied_) > 0.12f;
+        if (issue) {
+            x_ = tx;
+            z_ = tz;
+            gait_ = gait;
+            travelling_ = travel;
+            issued_ = now;
+        }
+        if (adjust) applied_ = speed_;
+        return {tx, tz, speed_, gait, issue, adjust};
+    }
+};
+
+enum class ControlAction { None, Block, Restore };
+struct MenuControl {
+    int owner{};
+    ControlAction update(int actor, bool liveMenu, bool controllable) {
+        if (actor != owner) owner = 0;
+        if (actor && liveMenu && controllable) {
+            owner = actor;
+            return ControlAction::Block;
+        }
+        if (!liveMenu && owner) {
+            owner = 0;
+            if (!controllable) return ControlAction::Restore;
+        }
+        return ControlAction::None;
+    }
+};
+
 inline bool reservedActor(int actor, int local, int remote, int remoteMount) {
     return !actor || actor == local || actor == remote || actor == remoteMount;
 }

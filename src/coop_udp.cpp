@@ -563,7 +563,7 @@ bool UdpSession::queueEvent(EventKind kind, i16 first, i16 second, Entity source
     auto& sequence = shot ? s.nextShotId : s.nextEventId;
     auto& queue = shot ? s.shotOutbox : s.outbox;
     Event event{nextId(sequence), kind, first, second, s.outTick, source, target};
-    if (source && !s.worldAuthority) return false;
+    if (shot && source && !s.worldAuthority) return false;
     if (!validEvent(event)) return false;
     sequence = event.id;
     queue.items.push_back({event, 0, EventAttempts});

@@ -323,7 +323,8 @@ private:
             relayState(*peer, data);
             return;
         }
-        if (data.kind == Message::Event && data.event.source && peer != peers_.data()) return;
+        if (data.kind == Message::Event && data.event.kind == EventKind::ShotFired &&
+            data.event.source && peer != peers_.data()) return;
         if (data.kind == Message::NpcHit && peer == peers_.data()) return;
         switch (data.kind) {
             case Message::Roster:
@@ -401,6 +402,8 @@ int test(bool solo) {
         first.submitWorld({43200, 3});
         right.activity = Mounted;
         right.mountModel = 511;
+        right.mountId = 431;
+        right.mountHealth = 715;
         right.pose.attachmentRevision = 3;
         right.mountPose = right.pose;
         right.mountPose.attachmentRevision = 3;
@@ -438,6 +441,7 @@ int test(bool solo) {
         if (!first.worldAuthority() || second.worldAuthority() || !second.remote() ||
             received.model != right.model || received.weapon != right.weapon ||
             (received.pose.flags & TestPartner) || !(received.activity & Mounted) ||
+            received.mountHealth != 715 || received.mountId != 431 ||
             received.mountModel != right.mountModel || received.mountPose.id != 1 ||
             received.mountPose.positionCm != right.mountPose.positionCm ||
             second.remote()->model != left.model ||
@@ -539,6 +543,28 @@ int test(bool solo) {
             events.front().kind != EventKind::Knockdown ||
             chats.size() != 1 || std::string_view(chats.front().text.data()) != "on my way" ||
             hits.size() != 1 || hits.front().npcId != 23 || hits.front().flags != NpcFallen) return 15;
+        const Ride ride{431, 65535};
+        for (int direction = 0; direction < 2; ++direction) {
+            auto& observer = direction ? second : first;
+            auto& rider = direction ? first : second;
+            if (!observer.queueEvent(EventKind::MountHit, 480, ride.token(), ride.id) ||
+                !observer.queueEvent(EventKind::RiderThrown, 0, ride.token(), ride.id) ||
+                !observer.queueEvent(EventKind::MountHit, 0, ride.token(), ride.id) ||
+                !rider.queueEvent(EventKind::MountLost, 0, ride.token(), ride.id)) return 18;
+            const u64 start = 5250 + direction * 500;
+            for (u64 now = start; now < start + 500; now += 20) {
+                first.poll(now, left);
+                second.poll(now, right);
+                server.tick(now);
+                Sleep(1);
+            }
+            const auto damage = rider.takeEvents(), lost = observer.takeEvents();
+            if (damage.size() != 3 || lost.size() != 1 || !ride.matches(damage[0]) ||
+                !ride.matches(damage[1]) || !ride.matches(damage[2]) || !ride.matches(lost[0]) ||
+                damage[0].first != 480 || damage[1].kind != EventKind::RiderThrown || damage[2].first != 0 ||
+                damage[2].kind != EventKind::MountHit || lost[0].kind != EventKind::MountLost ||
+                first.pendingEvents() || second.pendingEvents()) return 19;
+        }
     }
     return 0;
 }

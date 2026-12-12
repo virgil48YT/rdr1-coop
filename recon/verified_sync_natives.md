@@ -352,3 +352,26 @@ No ragdoll activation native or full skeleton writer was verified. The
 stagger action lets the local engine choose the reaction. The SDK's
 FIRE_PROJECTILE declaration disagrees with PC script usage for the second
 argument, so v9 uses a shooting task instead.
+
+## v10 current mount and native menu
+
+The supplied PC devkit for build 49788435 distinguishes the ridden mount
+from the owned horse in MODDING_GUIDE.md section 2.5. Its extracted script
+calls confirm these argument counts. The plugin continues to use the
+ScriptHook game thread for all calls.
+
+| Native | Hash | Arguments |
+|---|---|---|
+| GET_MOUNT | 0xDD31EC4E | 1 |
+| ACTOR_DISMOUNT_NOW | 0x0666B436 | 1 |
+| KILL_ACTOR | 0x8B08ECA2 | 1 |
+| TASK_GO_TO_COORD | 0x8C574832 | 3 |
+| TASK_OVERRIDE_SET_MOVESPEED_ABSOLUTE | 0xCE843315 | 2 |
+| IS_PLAYER_CONTROLLABLE | 0x9613C2D0 | 1 |
+| SET_PLAYER_CONTROL | 0xD17AFCD8 | 4 |
+
+The script corpus checks PauseScene with UI_ISACTIVE. In mp_scripts/pause.asm
+offset 0x29D6, PauseMenuScene is the argument to UI_POP. The plugin checks
+that layer for visibility too. It never pops it. This evidence establishes
+the layer names and call shapes. A two-PC test is needed to verify that the
+native menu remains interactive as simulation resumes.
